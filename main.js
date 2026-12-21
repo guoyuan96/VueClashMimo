@@ -792,10 +792,10 @@ async function stopAll() { const a = await stopSystemProxyOnly(); const b = awai
 
 let forcedReloading = false
 const isDomesticHost = host => host.endsWith('.cn') || DOMESTIC_DIRECT_DOMAINS.some(d => host === d || host.endsWith('.' + d))
-async function monitorTunDirectApps(conns) {
-  if (!state.tun || state.mode !== 'rule' || forcedReloading) return
+async function monitorTunDirectApps(conns, flush = false) {
+  if (!state.tun || state.mode !== 'rule' || forcedReloading) return 0
   const skipProcess = /^(Google Chrome|Chromium|Safari|Firefox|Microsoft Edge|mihomo|代理上网|畅行|ChangXing|ClashData|VueMiMo|VueClashMimo|Electron|Clash|WeChat|微信|QQ|DingTalk|钉钉|Feishu|飞书|kernel_task|launchd|mdnsresponder)$/i
-  let changed = false
+  let changed = false, learned = 0
   for (const c of conns || []) {
     const host = String(c.metadata?.host || '').toLowerCase().replace(/\.$/, '')
     const process = String(c.metadata?.process || '').split('/').pop()
@@ -808,18 +808,24 @@ async function monitorTunDirectApps(conns) {
     if (!learnApp && !(c.chains || []).includes('DIRECT')) continue
     if (state.forcedProxyApps.length >= 500 || state.customRules.length >= 1000) continue // 学习记录封顶，不无限涨拖慢规则生成
     if (!state.forcedProxyApps.some(x => x.process === process && x.host === host)) {
-      state.forcedProxyApps.push({ process, host, at: new Date().toISOString() }); changed = true
+      state.forcedProxyApps.push({ process, host, at: new Date().toISOString() }); changed = true; learned++
       pushLog(`TUN 学习：${process} 访问 ${host}，已记入持久规则（关 TUN 后保留）`)
     }
     if (!state.customRules.includes(host)) { state.customRules.push(host); changed = true }
   }
-  if (!changed) return
+  if (!changed) { if (flush) clearTimeout(monitorTunDirectApps._t); return 0 }
   saveState(state)
+  if (flush) { // 关 TUN 前最后一波：只学习落盘，配置由恢复系统代理时重启内核统一写入生效，不再等防抖
+    clearTimeout(monitorTunDirectApps._t)
+    pushLog(`TUN 关闭前最后学习 ${learned} 条，规则已落盘，恢复系统代理时写入配置生效`)
+    return learned
+  }
   // 防抖：TUN 下一波连接会学到一串域名，攒 3 秒再重载一次，不每秒重启配置
   clearTimeout(monitorTunDirectApps._t)
   monitorTunDirectApps._t = setTimeout(async () => { if (forcedReloading) return; forcedReloading = true
   try { await writeConfig(); await api('PUT', '/configs?force=true', { path: path.join(dataDir(), 'mihomo', 'config.yaml') }); pushLog('TUN 学到的规则已生效并持久保存（关 TUN 后只开系统代理也走代理）') }
   catch (e) { pushLog('强制代理规则重载失败：' + e.message) } finally { forcedReloading = false } }, 3000)
+  return learned
 }
 let pollFailLogged = false
 function startPolling() {
@@ -1166,10 +1172,22 @@ ipcMain.handle('tun', async (_e, on) => {
     if (r.response !== 0) throw new Error('已取消开启 TUN')
   }
   const wasProxy = desiredRunning, snap = prevProxySnapshot, prevTun = !!state.tun
+  // 关 TUN 前先把最后一波连接学完（轮询是 1 秒一次，不等下一轮就关会漏掉刚访问的域名）
+  if (!on && prevTun && core) {
+    try { const c = await api('GET', '/connections'); await monitorTunDirectApps(c.connections, true) }
+    catch (e) { pushLog('level=warning 关 TUN 前最后学习失败（已学到的规则不受影响）：' + e.message) }
+  }
   await stopCore(); state.tun = !!on; saveState(state); prevProxySnapshot = snap
-  try { if (on || wasProxy) await ensureCore() } catch (e) { state.tun = prevTun; saveState(state); if (prevTun || wasProxy) await ensureCore().catch(() => {}); throw e } // 授权取消/启动失败回滚；关 TUN 且代理关则不重启内核
-  if (wasProxy) { desiredRunning = true; await setSystemProxy(true); weSetProxy = true; setTerminalEnv(true); startWatchdog() }
-  return on ? 'TUN 已开启（临时接管，期间学到的 App 规则会持久保存）' : `TUN 已关闭，学到的 ${(state.forcedProxyApps || []).length} 条 App 规则已保留，只开系统代理即可`
+  // TUN 只是临时接管：关掉后自动恢复系统代理模式（开 TUN 前系统代理没开也恢复打开），
+  // 学到的 PROCESS-NAME/域名强制代理规则随重启内核写入配置生效，应用之后走系统代理命中。
+  const restoreProxy = !on && state.subscriptions.length > 0
+  try { if (on || wasProxy || restoreProxy) await ensureCore() } catch (e) {
+    if (on) { state.tun = prevTun; saveState(state); if (prevTun || wasProxy) await ensureCore().catch(() => {}); throw e } // 开 TUN 授权取消/启动失败回滚
+    desiredRunning = false; pushLog('level=error TUN 已关闭，但自动恢复系统代理失败：' + e.message); throw new Error('TUN 已关闭，但自动恢复系统代理失败：' + e.message)
+  }
+  if (wasProxy || restoreProxy) { desiredRunning = true; await setSystemProxy(true); weSetProxy = true; setTerminalEnv(true); startWatchdog() }
+  if (restoreProxy) pushLog(`TUN 已关闭，已自动恢复系统代理（127.0.0.1:${state.port}），学到的 ${(state.forcedProxyApps || []).length} 条 App 规则已写入配置生效`)
+  return on ? 'TUN 已开启（临时接管，期间学到的 App 规则会持久保存）' : `TUN 已关闭，学到的 ${(state.forcedProxyApps || []).length} 条 App 规则已保留并生效，已自动恢复系统代理`
 })
 ipcMain.handle('mode', async (_e, mode) => { if (!['rule','global','direct'].includes(mode)) throw new Error('模式不对：' + mode); state.mode = mode; saveState(state)
   if (core) { if (mode === 'global') await api('PUT', '/proxies/GLOBAL', { name: 'PROXY' }).catch(() => {}); await api('PATCH', '/configs', { mode }) }
@@ -1528,5 +1546,5 @@ if (process.env.CLASHDATA_TEST) module.exports = { get state() { return state },
   isDomesticHost, isInternalDomain, phyLabel, parseWifi, parseEthernet, parseTraffic, collectObjects,
   majority, normCountry, delayAll, delayOne, occupiedCorePorts, coreApiErrorText, pushLog, get logQueue() { return logQueue }, logs, dataDir, downloadSub, fetchText,
   AVOID_PORTS, RESERVED_GROUP_NAMES, SUPPORTED_PROXY_TYPES,
-  recordTrafficSample, finalizeTrafficStats, trafficSnapshot, fmtTrafficBytes, trafficLogFile, migrateDataDir, DATA_DIR_NAME,
+  recordTrafficSample, finalizeTrafficStats, trafficSnapshot, fmtTrafficBytes, trafficLogFile, migrateDataDir, DATA_DIR_NAME, monitorTunDirectApps,
   _resetTrafficStatsForTest() { trafficStats = null; trafficStatsDirty = false; trafficStatsSavedAt = 0; try { fs.rmSync(trafficStatsFile(), { force: true }) } catch {} try { fs.rmSync(trafficLogFile(), { force: true }) } catch {} } }

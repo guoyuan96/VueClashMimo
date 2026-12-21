@@ -46,7 +46,7 @@ cd ~/Desktop/VueClashMimo && npm install && npm run pack && cp -R release/mac*/*
 - 其余连接/warning/error/国外直连/没命中规则全部不弹框。系统代理被占用时的选择框保留（需用户做选择）。
 
 ## TUN 模式
-首页「开启 TUN 模式」按钮：启用 mihomo tun 虚拟网卡（auto-route + dns-hijack），WhatsApp/Gemini 等所有应用流量进内核过规则。macOS 需管理员权限，开启/关闭时会弹系统授权框输开机密码；关闭恢复系统代理模式。
+首页 TUN 开关是**临时接管学规则**，不是常开：应用不走系统代理时打开，mihomo tun 虚拟网卡（auto-route + dns-hijack）强制接管全部流量；期间每秒看连接，WhatsApp/Gemini/Google/Claude/OpenAI 等桌面 App 访问的国外域名（其他 App 走直连的国外域名也学）自动记成 PROCESS-NAME＋域名强制代理规则，持久保存并热重载生效。关掉 TUN 时先把最后一波连接学完，再**自动恢复系统代理**（开 TUN 前系统代理没开也恢复打开），学到的规则随重启内核写入配置，之后应用走系统代理就能命中。macOS 需管理员权限，开启/关闭时会弹系统授权框输开机密码。
 
 ## QUIC/UDP（YouTube 速度）
 节点默认开启 UDP（订阅明确关闭的除外），代理组不禁用 UDP；TUN 模式下 UDP 流量进内核，配合域名嗅探（sniffer）命中规则。Safari 看 YouTube 建议开 TUN，QUIC 才能走代理；节点本身不支持 UDP 时会降级 TCP，速度上不去是节点问题，换节点。

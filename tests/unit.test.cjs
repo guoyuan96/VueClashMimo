@@ -463,3 +463,18 @@ test('日志页: 默认最新在上 + core/error/traffic 分工标注 + traffic 
   assert.match(vue, /trafficLogTimeText/)
   assert.match(vue, /已记到/)
 })
+test('TUN 临时接管: 学 WhatsApp 域名成强制代理规则 + 关 TUN 自动恢复系统代理', async () => {
+  reset({ tun: true })
+  const n = await M.monitorTunDirectApps([
+    { metadata: { host: 'mmg.whatsapp.net', process: '/Applications/WhatsApp.app/Contents/MacOS/WhatsApp' }, chains: ['DIRECT'] },
+    { metadata: { host: 'www.baidu.com', process: 'WhatsApp' }, chains: ['DIRECT'] },
+  ], true)
+  assert.strictEqual(n, 1)
+  const rules = M.buildRules()
+  assert.ok(rules.includes('PROCESS-NAME,WhatsApp,PROXY'))
+  assert.ok(rules.includes('DOMAIN-SUFFIX,mmg.whatsapp.net,PROXY'))
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8')
+  assert.match(main, /关 TUN 前先把最后一波连接学完/)
+  assert.match(main, /const restoreProxy = !on && state\.subscriptions\.length > 0/)
+  assert.match(main, /已自动恢复系统代理/)
+})
