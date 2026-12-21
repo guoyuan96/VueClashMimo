@@ -405,3 +405,9 @@
 - 修复：V1 起内核前查混合/控制口占用直接报端口冲突；ensureCore 瞬时失败 1 秒后自动重试一次（端口冲突/无订阅/授权取消不重试）；startAll 失败回滚系统代理（快照还原）+清终端注入+停闲置内核；开关下方浅红框显示失败原因（首页/设置页），成功或再点清除；超时错误带最近日志。单测 70/70、vite build PASS。主进程改动需打包一次，界面热更新。
 
 // 2026-12-21 全量审计优化：run 超时、系统代理 singleflight+5s缓存、日志队列上限+error.log轮转、轮询在途保护、重启复查期望状态、热更新2s、preload注销。
+
+## 2026-12-21 V1 图标二进制推不上 GitHub
+- 现象：文本源码已推 GitHub 并回读一致，但 `build/icon.png`、`src/cat.png` 两张必需 PNG 不在仓库，fresh clone 不能完整打包，本地代码因此不能删。
+- 根因：GitHub 连接器 snapshot 只能推 UTF-8 文本，拒绝二进制内容；此前图标还被 .gitignore 忽略。
+- 修复：两张图转 base64 文本 `assets/icon.png.b64`、`assets/cat.png.b64` 入库；新增 `scripts/restore-assets.mjs` 解码还原并逐个校验字节数+sha256，`scripts/generate-icon.mjs` 打包前自动调用，校验不一致报错不写坏文件。
+- 验证：/tmp 空目录模拟 fresh clone（只有 scripts+assets），运行 generate-icon 还原两图，sha256 与原图一致；重复运行幂等。

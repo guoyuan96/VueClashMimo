@@ -14,7 +14,7 @@ release/
 # 打包前自动下载的内核与数据库（scripts/fetch-core.mjs）
 core/mihomo-*
 core/geo/
-# build/icon.png 必须入库：fresh clone 打包图标不可再生
+# build/icon.png 与 src/cat.png 以 base64 文本存 assets/*.b64 入库，scripts/restore-assets.mjs 还原校验
 
 # 本地数据与日志（可能含订阅地址，不要提交）
 *.log
