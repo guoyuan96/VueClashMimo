@@ -90,6 +90,7 @@
             <div class="p-card">
               <div class="p-net-row"><span class="p-net-text"><b>系统代理</b><small>开机自动接管系统代理</small></span><button class="switch" :class="{on:running,pending:busy}" @click="toggle"><i></i></button></div>
               <div class="p-net-row last"><span class="p-net-text"><b>TUN 模式</b><small>虚拟网卡 · 全局接管流量</small></span><button class="switch" :class="{on:tun,pending:busy}" @click="toggleTun"><i></i></button></div>
+              <p v-if="toggleError" class="toggle-error">{{ toggleError }}</p>
             </div>
             <div class="p-card p-mode-card">
               <div class="p-card-head"><h2>代理模式</h2></div>
@@ -238,6 +239,7 @@
             <h3>系统设置</h3>
             <div class="setting-row"><span>系统代理</span><button class="switch" :class="{on:running,pending:busy}" @click="toggle"><i></i></button></div>
             <div class="setting-row"><span>TUN 模式</span><button class="switch" :class="{on:tun,pending:busy}" @click="toggleTun"><i></i></button></div>
+            <p v-if="toggleError" class="toggle-error">{{ toggleError }}</p>
             <div class="setting-row"><span>开机自启</span><button class="switch" :class="{on:autostart}" @click="autostart=!autostart; saveSettings()"><i></i></button></div>
             <div class="setting-row"><span>终端注入</span><b>{{ running ? '已注入（新开终端走规则）' : '未注入' }}</b></div>
           </div>
@@ -386,7 +388,7 @@ const modeTiles = [['rule','规则'],['global','全局'],['direct','直连']]
 const modeList = [['rule','规则'],['global','全局'],['direct','直连']]
 const subUrls = ref({})
 const page = ref('home'), running = ref(false), coreRunning = ref(false), coreStartedAt = ref(0), nowTick = ref(Date.now()), busy = ref(false), switching = ref(false), closingWindow = ref(false)
-const msg = ref(''), err = ref('')
+const msg = ref(''), err = ref(''), toggleError = ref('') // 开关失败专用可见提示：显示在系统代理/TUN 开关下方，成功或再点即清
 // 红色错误提示框已删除：所有 err 只写 error.log（后端 pushLog level=error 追加），界面不显示、不闪
 let lastErrLogged='', lastErrLoggedAt=0
 function logErr(v){ const m=String(v||'').trim(); if(!m||(m===lastErrLogged&&Date.now()-lastErrLoggedAt<60000))return; lastErrLogged=m; lastErrLoggedAt=Date.now(); try{ apiInvoke('client-error', m).catch(()=>{}) }catch{} }
@@ -634,8 +636,8 @@ async function doRefresh() {
   else if (wasProxyOn !== true && proxyGroups.value.length) { wasProxyOn = true; hideArmed.value = false; scheduleAutoDelayTest() }
   maybeAutoSwitch() // 延迟数据更新后才判定：美国 ≤300 不动、>300/连不通才换、香港兜底
 }
-async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; try { await call('toggle', !running.value); await refresh() } catch { msg.value=''; await refresh().catch(()=>{}) } busy.value = false }
-async function toggleTun() { if (busy.value) return; busy.value = true; msg.value = ''; try { await call('tun', !tun.value); await refresh() } catch { await refresh().catch(()=>{}) } busy.value = false }
+async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; toggleError.value=''; try { await call('toggle', !running.value); await refresh() } catch(e) { msg.value=''; toggleError.value='打开失败：'+String(e?.message||e).replace(/^Error invoking remote method '[^']+': (Error: )?/,'')+'（系统代理已回滚未指向本软件，网络不受影响；详情记入 error.log）'; await refresh().catch(()=>{}) } busy.value = false }
+async function toggleTun() { if (busy.value) return; busy.value = true; msg.value = ''; toggleError.value=''; try { await call('tun', !tun.value); await refresh() } catch(e) { toggleError.value='TUN 操作失败：'+String(e?.message||e).replace(/^Error invoking remote method '[^']+': (Error: )?/,'')+'（详情记入 error.log）'; await refresh().catch(()=>{}) } busy.value = false }
 // 无感切换：先预热新节点（delay 拨号建连+DNS），再只改选择器指向；不关现有连接、不重启内核、不动系统代理。
 // 切换中不设 busy、不清旧 IP，状态显示「切换中…」而非断开；旧连接走旧节点自然结束，新请求走新节点。
 async function seamlessSwitch(target, doSwitch) {
@@ -706,7 +708,7 @@ async function testDelay(g) {
 async function testCurrentNode() { if (!currentNode.value || busy.value || testing.value.size) return; busy.value = true; testing.value = new Set([currentNode.value]); delayError.value = ''; const t0 = Date.now(); try { const r = normDelayResult(await call('delay', currentNode.value)); const wait = 1000 - (Date.now() - t0); if (wait > 0) await new Promise(r2 => setTimeout(r2, wait)); const d = r.delays; if (currentNode.value in d) { delays.value = {...delays.value, ...d}; recordDelayResults(d); delayMs.value = d[currentNode.value] || 0; lastDelayAt.value = new Date().toLocaleTimeString() } if (r.error) { delayError.value = r.error; err.value = r.error } } catch (e) { delayError.value = '测速没测成：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') + '。这次不记 Timeout，节点不会被隐藏' } testing.value = new Set(); busy.value = false } // 没测成保留原延迟显示，不改成 Timeout
 async function saveSettings() { await call('settings', {port: port.value, autostart: autostart.value}) }
 // 定时器/监听句柄全保存，卸载时清理：热更新重挂载不叠加（traffic 监听 preload 没暴露 off，用 disposed 守卫挡住旧回调）
-let disposed = false, networkTimer = null, refreshTimer = null, clockTimer = null
+let disposed = false, networkTimer = null, refreshTimer = null, clockTimer = null, trafficOff = null
 const onDocClick = e => { if (!e.target.closest?.('.p-auto-wrap')) autoMenuOpen.value = false }
 // 点 X 关闭动画（热更新版）：旧主进程没拦截 close、窗口直接销毁像闪退，界面层用 beforeunload 先拦住，
 // 240ms 缩小+下沉+淡出收下去再真关。热更新重载不能误拦：轮询 index.html 内容，变了说明主进程马上要
@@ -715,8 +717,8 @@ let allowUnload = false, hotReloadPending = false, indexSig = '', hotPollTimer =
 async function checkHotIndex(){ if (disposed || document.hidden || closingWindow.value || hotReloadPending) return; try { const t = await (await fetch(location.href, { cache: 'no-store' })).text(); if (!indexSig) indexSig = t; else if (t !== indexSig) hotReloadPending = true } catch {} }
 const onBeforeUnload = e => { if (allowUnload || hotReloadPending) return; e.preventDefault(); e.returnValue = false; if (closingWindow.value) return; closingWindow.value = true; closeTimer = setTimeout(() => { allowUnload = true; window.close() }, 240) }
 const onQuitKey = e => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'q') allowUnload = true }
-onMounted(() => { window.api?.on?.('traffic', t => { if (disposed) return; const hist = downHistory.value; hist.push(Math.max(0, t?.down || 0)); hist.shift(); if (Number.isFinite(t?.downTotal)) downTotal.value = Math.max(0, t.downTotal); if (Number.isFinite(t?.todayDown)) trafficStats.value = t }); clockTimer = setInterval(() => { nowTick.value = Date.now(); refreshTrafficLogSize(false) }, 1000); document.addEventListener('click', onDocClick); window.addEventListener('beforeunload', onBeforeUnload); window.addEventListener('keydown', onQuitKey); checkHotIndex(); hotPollTimer = setInterval(checkHotIndex, 250); refresh().then(() => { refreshTrafficLogSize(true); loadIpInfo() }).catch(() => {}); networkTimer = setInterval(() => { if (!document.hidden) loadNetwork(false) }, 5000); refreshTimer = setInterval(() => { nowTick.value = Date.now(); if (!busy.value && !document.hidden) refresh().catch(()=>{}) }, 3000) })
-onUnmounted(() => { disposed = true; clearInterval(networkTimer); clearInterval(refreshTimer); clearInterval(clockTimer); clearInterval(hotPollTimer); clearTimeout(closeTimer); document.removeEventListener('click', onDocClick); window.removeEventListener('beforeunload', onBeforeUnload); window.removeEventListener('keydown', onQuitKey) })
+onMounted(() => { trafficOff = window.api?.on?.('traffic', t => { if (disposed) return; const hist = downHistory.value; hist.push(Math.max(0, t?.down || 0)); hist.shift(); if (Number.isFinite(t?.downTotal)) downTotal.value = Math.max(0, t.downTotal); if (Number.isFinite(t?.todayDown)) trafficStats.value = t }); clockTimer = setInterval(() => { nowTick.value = Date.now(); refreshTrafficLogSize(false) }, 1000); document.addEventListener('click', onDocClick); window.addEventListener('beforeunload', onBeforeUnload); window.addEventListener('keydown', onQuitKey); checkHotIndex(); hotPollTimer = setInterval(checkHotIndex, 2000); refresh().then(() => { refreshTrafficLogSize(true); loadIpInfo() }).catch(() => {}); networkTimer = setInterval(() => { if (!document.hidden) loadNetwork(false) }, 5000); refreshTimer = setInterval(() => { nowTick.value = Date.now(); if (!busy.value && !document.hidden) refresh().catch(()=>{}) }, 3000) })
+onUnmounted(() => { disposed = true; trafficOff?.(); clearInterval(networkTimer); clearInterval(refreshTimer); clearInterval(clockTimer); clearInterval(hotPollTimer); clearTimeout(closeTimer); document.removeEventListener('click', onDocClick); window.removeEventListener('beforeunload', onBeforeUnload); window.removeEventListener('keydown', onQuitKey) })
 </script>
 <style>
 /* 照 Clash Verge 源码布局与主题（_theme.tsx / layout.scss / page.scss / enhanced-card），logo 用自己的，不抄 Clash 图标 */
@@ -835,6 +837,7 @@ select{max-width:72%;padding:10px 12px;min-height:44px;border:1px solid #0000003
 .msg{color:#06943D}.err{color:#FF3B30}.hint{color:#3C3C4399}
 .node-hidden-hint{color:#92400E;background:#FEF3C7;border-radius:999px;padding:2px 9px;font-size:12px;white-space:nowrap}
 .node-all-hidden{margin:6px 10px;padding:10px 12px;border-radius:10px;background:#FEF3C7;color:#92400E;font-size:13.5px;line-height:1.55}
+.toggle-error{margin:6px 10px;padding:10px 12px;border-radius:10px;background:#FEE2E2;color:#991B1B;font-size:13.5px;line-height:1.55}
 .node-delay-error{margin:6px 10px;padding:10px 12px;border-radius:10px;background:#FEE2E2;color:#991B1B;font-size:13.5px;line-height:1.55}
 .node-group-empty{grid-column:1/-1;margin:2px 0}
 .ok-text{color:#06943D}.bad-text{color:#FF3B30}

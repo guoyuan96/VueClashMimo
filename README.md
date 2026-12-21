@@ -263,3 +263,7 @@ V1 独立：工程 ~/Desktop/VueClashMimo、数据 ~/Library/Application Support
 - 日志页默认最新在上，按钮可切最旧在上。
 - core.log：内核全级别（debug/info/警告/错误）混在一起；error.log：只记错误，找错误看这个；traffic.log：流量，每小时整点追加上一小时，所以文件时间滞后，界面显示已记到几点、下次几点追加。
 - V1 日志目录 ~/Library/Application Support/VueClashMimo/logs/，V2 为 VueClashMimoV2/logs/，分开不共用。
+
+- 开代理失败处理：先起内核、成功才写系统代理；内核启动瞬时失败自动重试一次，端口被占直接报冲突；任何一步失败回滚系统代理并在开关下方显示原因，详情记 error.log，不会留系统代理指向没在跑的内核。
+
+// 2026-12-21 全量审计优化：run 超时、系统代理 singleflight+5s缓存、日志队列上限+error.log轮转、轮询在途保护、重启复查期望状态、热更新2s、preload注销。

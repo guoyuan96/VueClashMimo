@@ -14,7 +14,7 @@ release/
 # 打包前自动下载的内核与数据库（scripts/fetch-core.mjs）
 core/mihomo-*
 core/geo/
-build/icon.png
+# build/icon.png 必须入库：fresh clone 打包图标不可再生
 
 # 本地数据与日志（可能含订阅地址，不要提交）
 *.log
@@ -30,3 +30,11 @@ config.yml
 .idea/
 .vscode/
 *.swp
+
+# 界面截图不入库（公开仓库）
+home-*.png
+nodes-*.png
+sub-*.png
+settings-*.png
+menu-compare-*.png
+brand-v1*.png

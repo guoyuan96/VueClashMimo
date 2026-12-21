@@ -445,7 +445,7 @@ async function writeConfig() {
   fs.writeFileSync(path.join(dir, 'config.yaml'), YAML.stringify(buildConfig()))
   return dir
 }
-function run(cmd, args) { return new Promise(res => execFile(cmd, args, (e, stdout) => res({ ok: !e, out: String(stdout || ''), err: e ? e.message : '' }))) }
+function run(cmd, args, timeoutMs) { const t = timeoutMs || (cmd === 'osascript' ? 120000 : 8000); return new Promise(res => execFile(cmd, args, { timeout: t, maxBuffer: 4*1024*1024 }, (e, stdout) => res({ ok: !e, out: String(stdout || ''), err: e ? (e.killed ? cmd+' 超时 '+t+'ms 已终止' : e.message) : '' }))) } // 无超时会让 watchdog 永久卡死
 async function macServices() {
   const r = await run('networksetup', ['-listallnetworkservices'])
   return r.out.split('\n').slice(1).map(s => s.trim()).filter(s => s && !s.startsWith('*'))
@@ -454,8 +454,9 @@ async function macServices() {
 function parseProxyOut(out){const g=k=>{const m=out.match(new RegExp(k+':\\s*(.+)'));return m?m[1].trim():''};return{enabled:/yes/i.test(g('Enabled')),host:g('Server'),port:Number(g('Port'))||0}}
 let proxyStateCache={t:0,v:null}
 async function getSystemProxyState(){
-  if(proxyStateCache.v && Date.now()-proxyStateCache.t<2000) return proxyStateCache.v
-  const v=await getSystemProxyStateRaw(); proxyStateCache={t:Date.now(),v}; return v
+  if(proxyStateCache.v && Date.now()-proxyStateCache.t<5000) return proxyStateCache.v
+  if(proxyStateCache.p) return proxyStateCache.p // singleflight: state/watchdog 并发只派生一波 networksetup
+  proxyStateCache.p=getSystemProxyStateRaw().then(v=>{proxyStateCache={t:Date.now(),v};return v}).finally(()=>{proxyStateCache.p=null}); return proxyStateCache.p
 }
 async function getSystemProxyStateRaw(){
   if(process.platform==='darwin'){ // 各服务/三类代理并行查：串行时每 3 秒刷新要等 1+3N 次 networksetup
@@ -571,12 +572,11 @@ async function maybeSwitchOnNodeTimeout(line, level) {
     pushLog(picked ? `节点超时已自动切换到 ${picked.name}（延迟 ${picked.delay}ms）` : 'level=error 节点超时且无可用节点可切换，看日志文件')
   } catch {} finally { nodeSwitching = false }
 }
-let logDirReady = false, logQueue = Promise.resolve()
-function queueLogWrite(text) { // 异步串行落盘：内核日志爆发时同步 appendFileSync+mkdirSync 每行都卡主进程
-  logQueue = logQueue.then(async () => {
-    const d = path.join(dataDir(), 'logs'), f = path.join(d, 'core.log')
+let logDirReady = false, logQueue = Promise.resolve(), logQueueBytes = 0, logDropped = 0
+function queueLogWrite(text, file='core.log') { if (logQueueBytes > 8*1024*1024 && !/level=error/i.test(text)) { logDropped++; return logQueue } logQueueBytes += text.length; logQueue = logQueue.then(async () => { logQueueBytes -= text.length;
+    const d = path.join(dataDir(), 'logs'), f = path.join(d, file)
     if (!logDirReady) { await fs.promises.mkdir(d, { recursive: true }); logDirReady = true }
-    if (++logWriteCount % 500 === 0) { try { if ((await fs.promises.stat(f)).size > 5 * 1024 * 1024) await fs.promises.rename(f, f + '.1') } catch {} }
+    if (++logWriteCount % 200 === 0) { try { if ((await fs.promises.stat(f)).size > 5 * 1024 * 1024) await fs.promises.rename(f, f + '.1') } catch {} } // core/error 都 5MB 轮转
     await fs.promises.appendFile(f, text)
   }).catch(() => {})
   return logQueue
@@ -586,9 +586,9 @@ function pushLog(line) {
   const entry = { t: new Date().toLocaleTimeString(), line, level: level === 'warn' ? 'warning' : level }
   logs.push(entry); if (logs.length > 500) logs.shift()
   queueLogWrite(`${new Date().toISOString()} ${line}\n`)
-  if (level === 'error') { try { const d = path.join(dataDir(), 'logs'); fs.mkdirSync(d, { recursive: true }); fs.appendFileSync(path.join(d, 'error.log'), `${new Date().toISOString()} ${line}\n`) } catch {} } // 错误只追加 error.log，界面不弹红框
+  if (level === 'error') queueLogWrite(`${new Date().toISOString()} ${line}\n`, 'error.log') // 异步+轮转，不同步卡主进程
   if (quitting) return // 退出中只落盘，不发 IPC、不弹框、不切节点，避免 Object has been destroyed
-  safeSend('log', entry)
+  // 渲染层未订阅 log/core-exit，不再无监听发送
   maybeAlertCallbackFailure(line, level)
   maybeSwitchOnNodeTimeout(line, level)
 }
@@ -677,7 +677,15 @@ async function applySelection() {
 async function ensureCore() {
   if (core) return '内核已在运行'
   if (!state.subscriptions.length) { pushLog('level=error 内核未启动：还没有导入订阅链接'); throw new Error('还没有导入订阅链接') }
-  if (!coreStarting) coreStarting = startCore().finally(() => { coreStarting = null })
+  if (!coreStarting) coreStarting = (async () => {
+    try { return await startCore() } catch (e) {
+      // 自愈重试一次：瞬时失败（残留进程刚退出/端口刚释放）再试；端口冲突/无订阅/授权取消重试也没用，不重试
+      if (/端口冲突|还没有导入订阅|授权被取消|找不到 mihomo/.test(e.message)) throw e
+      pushLog('level=warning 内核启动失败，1 秒后自动重试一次：' + e.message)
+      await new Promise(r => setTimeout(r, 1000))
+      return startCore()
+    }
+  })().finally(() => { coreStarting = null })
   return coreStarting
 }
 function portFree(port) { return new Promise(res => { const srv = net.createServer(); srv.once('error', () => res(false)); srv.listen(port, '127.0.0.1', () => srv.close(() => res(true))) }) }
@@ -690,6 +698,8 @@ async function pickIpCheckPort() {
 }
 async function startCore() {
   if (core) return '内核已在运行'
+  const busyPorts = await occupiedCorePorts()
+  if (busyPorts.length) { const m = `端口冲突：${busyPorts.join('、')} 已被占用（可能是残留内核或其他代理软件），内核未启动；先 Cmd+Q 完全退出占用它的软件再试`; pushLog('level=error ' + m); throw new Error(m) }
   await pickIpCheckPort() // 专用入口端口被占就换下一个，不能拖垮整个内核启动
   const dir = await writeConfig(), bin = coreBin()
   if (!fs.existsSync(bin)) throw new Error('找不到 mihomo 内核文件：' + bin)
@@ -709,9 +719,9 @@ async function startCore() {
     core.stdout.on('data', d => String(d).split('\n').filter(Boolean).forEach(pushLog))
     core.stderr.on('data', d => String(d).split('\n').filter(Boolean).forEach(pushLog))
     core.on('error', e => pushLog('level=error 内核进程错误：' + e.message))
-    core.on('exit', (code, signal) => { const intentional = coreStopping; pushLog(`内核退出 code=${code} signal=${signal || ''}${intentional ? '（主动停止）' : ''}`); core = null; corePid = 0; coreStartedAt = 0; coreElevated = false; safeSend('core-exit', code)
+    core.on('exit', (code, signal) => { const intentional = coreStopping; stopPolling(); pushLog(`内核退出 code=${code} signal=${signal || ''}${intentional ? '（主动停止）' : ''}`); core = null; corePid = 0; coreStartedAt = 0; coreElevated = false; safeSend('core-exit', code)
       // 内核跟 Clash 一样常驻：只要不是主动停/退出软件，意外退出就自动拉起，不依赖系统代理开没开
-      if (!intentional && !quitting && (desiredRunning || state.tun) && state.subscriptions.length) setTimeout(() => { if (!quitting && !core) ensureCore().then(() => pushLog('内核已自动重启')).catch(e => pushLog('level=error 内核自动重启失败：' + e.message)) }, 1000) })
+      if (!intentional && !quitting && (desiredRunning || state.tun) && state.subscriptions.length) setTimeout(() => { if (!quitting && !core && (desiredRunning || state.tun) && state.subscriptions.length) ensureCore().then(() => pushLog('内核已自动重启')).catch(e => pushLog('level=error 内核自动重启失败：' + e.message)) }, 1000) })
   }
   for (let i = 0; i < 40; i++) {
     try {
@@ -723,7 +733,7 @@ async function startCore() {
   // 启动超时必须清掉 core 标记，否则 ensureCore 永远回「已在运行」、再也拉不起来
   if (!coreElevated && core && core.kill) { try { core.kill('SIGKILL') } catch {} }
   core = null; corePid = 0; coreStartedAt = 0; coreElevated = false; stopPolling()
-  throw new Error('内核启动超时，看日志文件')
+  throw new Error('内核启动超时（20 秒控制口无响应），最近日志：' + logs.slice(-3).map(x => x.line).join(' | ') + '；详情看 logs/core.log 与 error.log')
 }
 
 async function restoreProxySnapshot(snap){
@@ -827,10 +837,10 @@ async function monitorTunDirectApps(conns, flush = false) {
   catch (e) { pushLog('强制代理规则重载失败：' + e.message) } finally { forcedReloading = false } }, 3000)
   return learned
 }
-let pollFailLogged = false
+let pollFailLogged = false, pollInFlight = false, pollSeq = 0
 function startPolling() {
   stopPolling()
-  pollTimer = setInterval(async () => {
+  pollTimer = setInterval(async () => { if (pollInFlight) return; pollInFlight = true; const seq = ++pollSeq;
     try {
       const c = await api('GET', '/connections')
       const now = Date.now()
@@ -844,7 +854,7 @@ function startPolling() {
       monitorTunDirectApps(c.connections)
       safeSend('traffic', speed)
       pollFailLogged = false
-    } catch (e) { if (!pollFailLogged) { pollFailLogged = true; pushLog('level=warning 流量轮询失败（内核接口没响应，恢复后自动继续）：' + e.message) } }
+    } catch (e) { if (!pollFailLogged) { pollFailLogged = true; pushLog('level=warning 流量轮询失败（内核接口没响应，恢复后自动继续）：' + e.message) } } finally { if (seq === pollSeq) pollInFlight = false }
   }, 1000)
 }
 function stopPolling() { if (pollTimer) clearInterval(pollTimer); pollTimer = null }
@@ -1158,7 +1168,16 @@ async function startAll() {
   }
   desiredRunning = true
   try { const a = await ensureCore(); const b = await setSystemProxy(true); weSetProxy=true; const c = setTerminalEnv(true); startWatchdog(); return `${a}；${b}；${c}` }
-  catch (e) { desiredRunning = false; stopWatchdog(); pushLog('level=error 打开系统代理失败：' + e.message); throw e }
+  catch (e) {
+    // 回滚：内核先起、系统代理后写，内核失败时系统代理根本没动；若写系统代理中途失败，
+    // 必须把已写入的部分还原（有接管前快照还原快照，否则只关指向本软件的），清终端注入、停闲置内核，
+    // 绝不留「系统代理指向没在跑的内核」导致全机断网。
+    desiredRunning = false; stopWatchdog()
+    try { const states = await getSystemProxyState(); const ours = states.some(st => ['web','secure','socks'].some(k => isOurs(st[k])))
+      if (ours) { await setSystemProxy(false); if (prevProxySnapshot) { await restoreProxySnapshot(prevProxySnapshot); prevProxySnapshot = null } weSetProxy = false; pushLog('打开失败已回滚系统代理设置') } } catch (e2) { pushLog('level=error 打开失败回滚系统代理也失败：' + e2.message) }
+    try { setTerminalEnv(false) } catch {}
+    if (!state.tun && core) await stopCore().catch(() => {})
+    pushLog('level=error 打开系统代理失败：' + e.message); throw e }
 }
 ipcMain.handle('toggle', async (_e, on) => on ? await startAll() : await stopSystemProxyOnly())
 ipcMain.handle('tun', async (_e, on) => {
