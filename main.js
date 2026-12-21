@@ -12,34 +12,78 @@ let weSetProxy=false, prevProxySnapshot=null, desiredRunning=false, watchdogTime
 let lastTotals = { up: 0, down: 0, t: 0 }, speed = { up: 0, down: 0 }, lastProxySpeed = null
 let ipCheckPort = 44618 // 代理 IP 专用入口端口（随机段，避开常用端口；启动时探活换空闲口）
 
-// userData 恢复：原目录是 appData/proxy-app（数据在 proxy-app/proxy-app/state.json）。
-// 改名时曾误钉到 appData/代理上网，订阅像丢了一样（原文其实还在旧目录）。
-// 启动时扫所有用过的名字目录，把有订阅的 state 合并回原目录 proxy-app，再钉住它，改名不再丢。
+// 数据目录统一（2026-12-21）：V1 自己的目录 ~/Library/Application Support/VueClashMimo/（单层）。
+// 为何以前是 proxy-app/proxy-app 双层：最初工程名 proxy-app，Electron userData=appData/proxy-app，
+// 代码又在 userData 下再建一层 proxy-app 放 state/logs；后来多次改名（代理上网/畅行/ChangXing/
+// ClashData/VueMiMo/VueClashMimo），为防订阅丢失一直把 userData 钉回旧 proxy-app，双层就留下了。
+// 现一次性迁移：旧目录（各旧名/proxy-app/ 及旧 userData 的 Local Storage）的订阅 state 合并、
+// traffic-stats/logs/mihomo 复制到新目录，旧目录原样保留不删（当备份）；标记文件保证只迁一次，
+// 之后删订阅不会被旧目录复活。V2 是独立的 VueClashMimoV2 目录，互不影响。
+const DATA_DIR_NAME = 'VueClashMimo'
 const USERDATA_NAMES = ['proxy-app', '代理上网', '畅行', 'ChangXing', 'ClashData', 'VueMiMo', 'VueClashMimo']
 let recoveredFrom = []
-try {
-  const appData = app.getPath('appData')
-  const canonDir = path.join(appData, 'proxy-app', 'proxy-app')
-  const found = []
+function migrateDataDir(appData) {
+  const canonDir = path.join(appData, DATA_DIR_NAME)
+  const marker = path.join(canonDir, '.data-dir-migrated.json')
+  const done = { dir: canonDir, recoveredFrom: [], migrated: false }
+  try { fs.mkdirSync(canonDir, { recursive: true }) } catch { return done }
+  if (fs.existsSync(marker)) return done
+  // 旧数据根：每个旧名下的嵌套 proxy-app/，外加旧名本身（万一某版直接放 state.json）
+  const legacyRoots = []
   for (const name of USERDATA_NAMES) {
-    const f = path.join(appData, name, 'proxy-app', 'state.json')
-    try { const st = JSON.parse(fs.readFileSync(f, 'utf8')); found.push({ name, f, st, subs: Array.isArray(st.subscriptions) ? st.subscriptions : [], mtime: fs.statSync(f).mtimeMs }) } catch {}
+    legacyRoots.push({ name, dir: path.join(appData, name, 'proxy-app') })
+    if (name !== DATA_DIR_NAME) legacyRoots.push({ name, dir: path.join(appData, name) })
   }
+  const readState = f => { try { const st = JSON.parse(fs.readFileSync(f, 'utf8')); return { st, subs: Array.isArray(st.subscriptions) ? st.subscriptions : [], mtime: fs.statSync(f).mtimeMs } } catch { return null } }
+  const canonState = readState(path.join(canonDir, 'state.json'))
+  const found = legacyRoots.map(x => ({ ...x, ...(readState(path.join(x.dir, 'state.json')) || {}) })).filter(x => x.st)
   const withSubs = found.filter(x => x.subs.length)
-  if (withSubs.length) {
-    // 以订阅最多、最新的一份为底，其余目录里不重复的订阅合并进来（按 url/id 去重），不覆盖已有
-    withSubs.sort((a, b) => b.subs.length - a.subs.length || b.mtime - a.mtime)
-    const base = { ...withSubs[0].st, subscriptions: [...withSubs[0].subs] }
-    for (const x of withSubs.slice(1)) for (const sub of x.subs)
+  // 订阅合并：新目录已有订阅时以新目录为底，只补旧目录里不重复的（按 url/id 去重），不覆盖
+  const pool = [...(canonState?.subs.length ? [{ name: DATA_DIR_NAME, ...canonState }] : []), ...withSubs]
+  if (pool.length) {
+    pool.sort((a, b) => (a.name === DATA_DIR_NAME ? -1 : b.name === DATA_DIR_NAME ? 1 : b.subs.length - a.subs.length || b.mtime - a.mtime))
+    const base = { ...pool[0].st, subscriptions: [...pool[0].subs] }
+    for (const x of pool.slice(1)) for (const sub of x.subs)
       if (!base.subscriptions.some(y => (sub.url && y.url === sub.url) || y.id === sub.id)) base.subscriptions.push(sub)
     if (!base.subscriptions.some(x => x.id === base.currentSubId)) base.currentSubId = base.subscriptions[0]?.id || null
-    fs.mkdirSync(canonDir, { recursive: true })
-    fs.writeFileSync(path.join(canonDir, 'state.json'), JSON.stringify(base, null, 2))
-    recoveredFrom = withSubs.map(x => `${x.name}(${x.subs.length}条订阅)`)
+    const tmpF = path.join(canonDir, 'state.json.tmp')
+    fs.writeFileSync(tmpF, JSON.stringify(base, null, 2)); fs.renameSync(tmpF, path.join(canonDir, 'state.json'))
+    done.recoveredFrom = withSubs.map(x => `${x.name}(${x.subs.length}条订阅)`)
+  } else if (!canonState && found.length) {
+    // 没订阅但有旧设置：带最新一份设置过来，不让端口/模式等重置
+    found.sort((a, b) => b.mtime - a.mtime)
+    fs.writeFileSync(path.join(canonDir, 'state.json'), JSON.stringify(found[0].st, null, 2))
+    done.recoveredFrom = [`${found[0].name}(设置)`]
   }
-  app.setPath('userData', path.join(appData, 'proxy-app'))
+  // 其余文件：traffic-stats 取最新一份（新目录已有不覆盖）；logs 复制缺失、两边都有则旧的追加进新的（只迁一次不重复）；
+  // mihomo/ 只补缺失（config 本来就会重生成，geo/cache 不丢）；旧 userData 的 Local/Session Storage 补缺失（timeout 计数/代理IP缓存）
+  const copyIfMissing = (src, dst) => { try { if (fs.existsSync(src) && !fs.existsSync(dst)) { fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.cpSync(src, dst, { recursive: true }); return true } } catch {} return false }
+  const legacyDataRoots = [...new Set(found.map(x => x.dir).concat(legacyRoots.filter(x => x.dir.endsWith('proxy-app')).map(x => x.dir)))]
+  for (const root of legacyDataRoots) {
+    copyIfMissing(path.join(root, 'traffic-stats.json'), path.join(canonDir, 'traffic-stats.json'))
+    for (const f of ['core.log', 'core.log.1', 'error.log', 'traffic.log']) {
+      const src = path.join(root, 'logs', f), dst = path.join(canonDir, 'logs', f)
+      try {
+        if (!fs.existsSync(src) || !fs.statSync(src).size) continue
+        if (!fs.existsSync(dst) || !fs.statSync(dst).size) copyIfMissing(src, dst)
+        else if (fs.readFileSync(src).compare(fs.readFileSync(dst)) !== 0)
+          fs.appendFileSync(dst, `\n----- 以下为旧目录 ${root} 迁移合并的 ${f} -----\n` + fs.readFileSync(src, 'utf8'))
+      } catch {}
+    }
+    try { for (const f of fs.readdirSync(path.join(root, 'mihomo'))) copyIfMissing(path.join(root, 'mihomo', f), path.join(canonDir, 'mihomo', f)) } catch {}
+  }
+  for (const name of USERDATA_NAMES) for (const d of ['Local Storage', 'Session Storage'])
+    copyIfMissing(path.join(appData, name, d), path.join(canonDir, d))
+  try { fs.writeFileSync(marker, JSON.stringify({ migratedAt: new Date().toISOString(), from: done.recoveredFrom }, null, 2)) } catch {}
+  done.migrated = true
+  return done
+}
+try {
+  const r = migrateDataDir(app.getPath('appData'))
+  recoveredFrom = r.recoveredFrom
+  app.setPath('userData', r.dir)
 } catch {}
-const dataDir = () => path.join(app.getPath('userData'), 'proxy-app')
+const dataDir = () => app.getPath('userData')
 const stateFile = () => path.join(dataDir(), 'state.json')
 // 支持的节点协议集合与 type 归一（详见 buildConfig 前注释；放顶部是因为 migrateState 启动时就要用）
 const AVOID_PORTS = new Set([7897,17897,45617,19091,1054,46619,19090,1053,3306,6379,11211,2375,5432,27017,8080,8000,5050,22,80,443,53,25,110,143,993,995,587,465,1433,1521,9200,5601,5672,15672,9092,2181,8848,3000,5000,5173,8888,9000])
@@ -195,18 +239,20 @@ function coreBin() {
   return path.join(process.resourcesPath, 'core', name)
 }
 const ctrl = () => `http://127.0.0.1:19090`
-function api(method, p, body) {
+function apiStatus(method, p, body) { // 带 HTTP 状态码：测速要分清「节点连不通(503)」和「内核没起来(连不上控制口)」
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : null
     const req = http.request(ctrl() + p, { method, headers: data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {} }, res => {
       const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => { const buf = Buffer.concat(chunks).toString('utf8') // 整包解码：逐分片 += 会把被切开的 emoji/汉字变成 �
-        try { resolve(buf ? JSON.parse(buf) : {}) } catch { resolve({ raw: buf }) }
+        let parsed; try { parsed = buf ? JSON.parse(buf) : {} } catch { parsed = { raw: buf } }
+        resolve({ status: res.statusCode, data: parsed })
       })
     })
     req.on('error', reject); req.setTimeout(8000, () => req.destroy(new Error('内核接口超时')))
     if (data) req.write(data); req.end()
   })
 }
+async function api(method, p, body) { return (await apiStatus(method, p, body)).data }
 function fetchText(url, redirects = 5) {
   return new Promise((resolve, reject) => {
     const lib = url.startsWith('https:') ? https : http
@@ -520,7 +566,7 @@ async function maybeSwitchOnNodeTimeout(line, level) {
     const p = await api('GET', '/proxies')
     let cur = p.proxies?.PROXY?.now
     while (cur && p.proxies?.[cur]?.all) cur = p.proxies[cur].now
-    if (cur && await delayOne(cur)) return // 当前节点还活，单次超时不切
+    if (cur && (await delayOne(cur)).delay) return // 当前节点还活，单次超时不切（没测成也不切，不误判）
     const picked = await pickFastestAlive().catch(() => null)
     pushLog(picked ? `节点超时已自动切换到 ${picked.name}（延迟 ${picked.delay}ms）` : 'level=error 节点超时且无可用节点可切换，看日志文件')
   } catch {} finally { nodeSwitching = false }
@@ -546,19 +592,43 @@ function pushLog(line) {
   maybeAlertCallbackFailure(line, level)
   maybeSwitchOnNodeTimeout(line, level)
 }
+function coreApiErrorText(e) { // 连不上控制口 = 内核没起来/端口被占/内核挂了，不是节点 Timeout
+  const code = e && e.code ? e.code : ''
+  if (code === 'ECONNREFUSED') return '连不上内核控制口 127.0.0.1:19090（ECONNREFUSED），内核没起来或端口被别的软件占用'
+  if (code === 'ECONNRESET' || code === 'EPIPE') return `内核控制口连接被断开（${code}），内核可能刚退出或被占用`
+  return '内核接口没响应（' + String((e && e.message) || e) + '），内核可能没起来或卡住'
+}
 async function delayOne(name, timeout = 3000) {
-  try { const d = await api('GET', `/proxies/${encodeURIComponent(name)}/delay?url=${encodeURIComponent('http://www.gstatic.com/generate_204')}&timeout=${timeout}`); return d.delay || 0 } catch { return 0 }
+  // 回 {delay:ms}（0=节点真连不通 Timeout）或 {error:原因}（没测成：内核未起/端口冲突/节点不在配置里）。
+  // 没测成的绝不回 delay=0——旧逻辑任何失败都记 0，内核没起来测一次就把全部节点记 Timeout 藏光，节点页空了还不说原因。
+  try {
+    const { status, data } = await apiStatus('GET', `/proxies/${encodeURIComponent(name)}/delay?url=${encodeURIComponent('http://www.gstatic.com/generate_204')}&timeout=${timeout}`)
+    if (status === 200 && data && Number.isFinite(data.delay)) return { delay: data.delay }
+    const msg = String((data && (data.message || data.raw)) || '')
+    if (status === 503 || /timeout|deadline/i.test(msg)) return { delay: 0 } // mihomo 节点拨号失败/超时回 503，这才是真 Timeout
+    return { error: `内核接口回 HTTP ${status}${msg ? '：' + msg : ''}（节点可能不在当前内核配置里）` }
+  } catch (e) { return { error: coreApiErrorText(e) } }
 }
 async function delayAll(names) { // 并发上限 48：几百节点全并发会把内核接口/文件描述符打满，反而全超时
-  const out = {}; let i = 0
-  await Promise.all(Array.from({ length: Math.min(48, names.length) }, async () => { while (i < names.length) { const n = names[i++]; out[n] = await delayOne(n) } })) // 0 = Timeout，前端标红沉底
-  return out
+  const delays = {}, failed = []; let i = 0
+  await Promise.all(Array.from({ length: Math.min(48, names.length) }, async () => { while (i < names.length) { const n = names[i++]; const r = await delayOne(n); if (r.error) failed.push({ name: n, error: r.error }); else delays[n] = r.delay } }))
+  // failed 里的节点不进 delays：前端不写 delay=0、不记 Timeout 计数、不隐藏；error 给界面+error.log 说清真实原因
+  let error = ''
+  if (failed.length) error = Object.keys(delays).length
+    ? `${failed.length} 个节点没测成（${failed[0].error}），没记 Timeout、没隐藏；其余 ${Object.keys(delays).length} 个已更新`
+    : `测速没测成：${failed[0].error}。这次不记 Timeout，节点不会被隐藏，修好后再测`
+  return { delays, failed, error }
+}
+async function occupiedCorePorts() { // 内核没跑时查混合口+控制口被谁占了（另一版/其他代理），占了就别硬起内核等 20 秒超时
+  const busy = []
+  for (const port of [state.port, 19090]) if (!(await portFree(port))) busy.push(port)
+  return busy
 }
 async function pickFastestAlive() {
   const p = await api('GET', '/proxies')
   const names = Object.values(p.proxies || {}).filter(x => !x.all && !['DIRECT','REJECT','GLOBAL','PROXY'].includes(x.name)).map(x => x.name)
   if (!names.length) return null
-  const delays = await delayAll(names)
+  const { delays } = await delayAll(names)
   const alive = Object.entries(delays).filter(([,d]) => d > 0).sort((a, b) => (isUSNode(b[0]) - isUSNode(a[0])) || (a[1] - b[1])) // 美国节点优先，组内再比延迟
   if (!alive.length) return null
   const [name, delay] = alive[0]
@@ -1111,12 +1181,21 @@ ipcMain.handle('select-proxy', async (_e, { group, name }) => {
   if (core) await api('PUT', `/proxies/${encodeURIComponent(group)}`, { name })
   return null })
 ipcMain.handle('delay', async (_e, group) => {
-  await ensureCore()
-  const p = await api('GET', '/proxies')
+  // 内核未起/端口冲突时测速失败不记 Timeout：不回 delay=0、不写历史、不隐藏，
+  // 真实原因回界面提示 + 写 error.log。旧逻辑 ensureCore 抛错被界面吞掉，或全节点记 0 藏光。
+  const notTested = msg => { pushLog('level=error ' + msg); return { delays: {}, failed: [], error: msg } }
+  if (!core) {
+    const busyPorts = await occupiedCorePorts()
+    if (busyPorts.length) return notTested(`测速没测成：端口 ${busyPorts.join('、')} 已被占用（可能是另一版 ClashMimo 或其他代理软件在用），V1 内核没起来。这次不记 Timeout，节点不会被隐藏；关掉占用端口的软件后再测`)
+  }
+  try { await ensureCore() } catch (e) { return notTested(`测速没测成：内核没起来（${e.message}）。这次不记 Timeout，节点不会被隐藏`) }
+  let p
+  try { p = await api('GET', '/proxies') } catch (e) { return notTested(`测速没测成：${coreApiErrorText(e)}。这次不记 Timeout，节点不会被隐藏`) }
   const names = group === '全部' ? Object.values(p.proxies || {}).filter(x => !x.all && !['DIRECT','REJECT'].includes(x.name)).map(x => x.name)
     : p.proxies?.[group]?.all ? p.proxies[group].all.filter(n => !p.proxies[n]?.all)
     : p.proxies?.[group] ? [group] : [] // 单个节点名 = 只测当前节点
   const out = await delayAll(names)
+  if (out.error) pushLog('level=error ' + out.error)
   if (!desiredRunning && !state.tun) await stopCore() // 手动测速临时起内核，测完释放，不闲置占用
   return out
 })
@@ -1401,7 +1480,7 @@ function createWindow() {
     step()
   })
   w.on('closed', () => { if (win === w) win = null })
-  const curDist = (fs.existsSync(extDist) && mtime(extDist) >= mtime(distFile)) ? extDist : distFile
+  const curDist = fs.existsSync(extDist) ? extDist : distFile // 桌面 renderer-dist 存在就优先，绝不 mtime 比包内（打包后包内更新会判桌面旧、热更新失效）
   if (fs.existsSync(curDist)) { w.loadFile(curDist); if (curDist === extDist) pushLog('界面热更新：已加载桌面源码 renderer-dist（改界面同步后自动刷新，不用打包）') }
   else w.loadURL('http://localhost:5173')
   return w
@@ -1410,9 +1489,10 @@ app.whenReady().then(() => {
   state = { ...state, ...loadState() }; migrateState(); saveState(state)
   startTrafficAccounting() // 每小时流量日志 + 凌晨昨日汇总（错过开机补算）
   createWindow()
-  let hotSig = mtime(extDist) + ':' + (() => { try { return fs.statSync(extDist).size } catch { return 0 } })(), hotTimer = null
+  const hotHash = () => { try { return require('crypto').createHash('sha1').update(fs.readFileSync(extDist)).digest('hex') } catch { return '' } }
+  let hotSig = hotHash(), hotTimer = null
   const checkHot = () => { // 同步工具常是整文件替换，fs.watch 易丢事件，2 秒轮询 mtime+size 兜底
-    const sig = mtime(extDist) + ':' + (() => { try { return fs.statSync(extDist).size } catch { return 0 } })()
+    const sig = hotHash()
     if (sig === hotSig || !fs.existsSync(extDist)) return
     hotSig = sig; clearTimeout(hotTimer)
     hotTimer = setTimeout(() => { if (win && !win.isDestroyed()) { pushLog('界面热更新：检测到新 renderer-dist，自动刷新界面'); win.loadFile(extDist) } }, 600) // 等 assets 同步完再刷，避免刷到一半白屏
@@ -1420,7 +1500,7 @@ app.whenReady().then(() => {
   try { fs.watch(path.dirname(extDist), checkHot) } catch {}
   setInterval(checkHot, 2000).unref?.()
   // 照 Clash：软件一打开内核就自动运行，不等开系统代理；订阅组/节点靠 staticProxies 立即显示
-  if (recoveredFrom.length) pushLog(`订阅已从旧数据目录恢复合并：${recoveredFrom.join('、')}，共 ${state.subscriptions.length} 条，现目录 ${dataDir()}`)
+  if (recoveredFrom.length) pushLog(`订阅已从旧数据目录迁移合并到 VueClashMimo：${recoveredFrom.join('、')}，共 ${state.subscriptions.length} 条，现目录 ${dataDir()}（旧目录保留未删）`)
   if (state.subscriptions.length) getSystemProxyState().then(states => {
     const ours = states.some(st => ['web','secure','socks'].some(k => isOurs(st[k])))
     if (ours || state.tun) { desiredRunning = ours; if (ours) { weSetProxy = true; startWatchdog() } return ensureCore().then(m => pushLog(m + '（系统代理/TUN 已开，启动恢复内核）')) }
@@ -1446,7 +1526,7 @@ if (process.env.CLASHDATA_TEST) module.exports = { get state() { return state },
   migrateState, validatePort, normalizeProxyType, countProxyTypes, isUSNode, sanitizeSub, parseSubscription,
   subscriptionRules, buildRuleEntries, buildRules, buildConfig, infraConfig, staticProxies, parseProxyOut, isOurs,
   isDomesticHost, isInternalDomain, phyLabel, parseWifi, parseEthernet, parseTraffic, collectObjects,
-  majority, normCountry, delayAll, pushLog, get logQueue() { return logQueue }, logs, dataDir, downloadSub, fetchText,
+  majority, normCountry, delayAll, delayOne, occupiedCorePorts, coreApiErrorText, pushLog, get logQueue() { return logQueue }, logs, dataDir, downloadSub, fetchText,
   AVOID_PORTS, RESERVED_GROUP_NAMES, SUPPORTED_PROXY_TYPES,
-  recordTrafficSample, finalizeTrafficStats, trafficSnapshot, fmtTrafficBytes, trafficLogFile,
+  recordTrafficSample, finalizeTrafficStats, trafficSnapshot, fmtTrafficBytes, trafficLogFile, migrateDataDir, DATA_DIR_NAME,
   _resetTrafficStatsForTest() { trafficStats = null; trafficStatsDirty = false; trafficStatsSavedAt = 0; try { fs.rmSync(trafficStatsFile(), { force: true }) } catch {} try { fs.rmSync(trafficLogFile(), { force: true }) } catch {} } }

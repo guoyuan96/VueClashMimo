@@ -146,15 +146,18 @@
           </div>
           <div class="p-proto-foot"><template v-if="copiedProto"><Icon name="check"/> 已复制 {{ copiedProto }} 配置模板</template><template v-else>点击协议复制配置模板</template></div>
         </div>
-        <div class="search-row"><input v-model="nodeSearch" placeholder="过滤搜索（支持 delay<300）"><span class="hint">延迟低在前</span><span class="hint">{{ proxyGroups.reduce((a,g)=>a+usableCount(g),0) }} 个可用节点</span></div>
+        <div class="search-row"><input v-model="nodeSearch" placeholder="过滤搜索（支持 delay<300）"><span class="hint">延迟低在前</span><span class="hint">{{ nodeHiddenTotal.visible }} 个可用节点</span><span v-if="nodeHiddenTotal.hidden" class="hint node-hidden-hint">已隐藏 {{ hiddenText(nodeHiddenTotal) }}</span></div>
+        <p v-if="delayError" class="node-delay-error">{{ delayError }}</p>
         <p v-if="!proxyGroups.length" class="hint">还没有订阅节点，先去订阅页导入。</p>
+        <p v-else-if="nodeHiddenTotal.total && !nodeHiddenTotal.visible" class="node-all-hidden">订阅里有 {{ nodeHiddenTotal.total }} 个节点，但全被隐藏了：{{ hiddenText(nodeHiddenTotal) }}。点右上「全部延迟测试」重新测，测通的会自动回来；一直 Timeout 的是节点本身连不通。</p>
         <div v-for="g in proxyGroups" :key="g.name" class="group">
           <div class="group-head" @click="collapsed[g.name]=!collapsed[g.name]">
             <b><span class="grp-chev" :class="{open:!collapsed[g.name]}"><Icon name="chevRight"/></span> {{ g.name }}</b>
-            <span class="hint">{{ usableCount(g) }} 个可用</span><span class="group-now" :title="displayNode(g.now)">{{ nodeLabel(g.now) }}{{ delays[g.now] ? ' · ' + delays[g.now] + 'ms' : '' }}</span>
+            <span class="hint">{{ usableCount(g) }} 个可用</span><span v-if="hiddenStats(g).hidden" class="hint node-hidden-hint">已隐藏 {{ hiddenText(hiddenStats(g)) }}</span><span class="group-now" :title="displayNode(g.now)">{{ nodeLabel(g.now) }}{{ delays[g.now] ? ' · ' + delays[g.now] + 'ms' : '' }}</span>
             <button :disabled="testing.size>0" @click.stop="testDelay(g.name)">{{ testing.size ? 'test…' : '延迟测试' }}</button>
           </div>
           <div v-if="!collapsed[g.name]" class="nodes">
+            <p v-if="hiddenStats(g).total && !visibleNodes(g).length" class="hint node-group-empty">本组 {{ hiddenStats(g).total }} 个全被隐藏（{{ hiddenText(hiddenStats(g)) }}），点「延迟测试」重测，测通的会自动回来。</p>
             <button v-for="n in visibleNodes(g)" :key="n" class="node" :class="{active:isActiveNode(g,n)}" @click="select(g.name,n)">
               <span class="node-main"><span class="node-name" :title="displayNode(n)">{{ nodeLabel(n) }}</span><span class="node-type">{{ nodeTypes[n] || '' }}</span></span>
               <span v-if="testing.has(n)" class="delay testing">test…</span>
@@ -188,7 +191,7 @@
           </div>
           <div class="p-wave"><svg class="p-traffic-svg" viewBox="0 0 600 90" preserveAspectRatio="none" aria-hidden="true"><line class="p-wave-grid" x1="0" y1="6" x2="600" y2="6"/><line class="p-wave-grid" x1="0" y1="46" x2="600" y2="46"/><line class="p-wave-grid" x1="0" y1="86" x2="600" y2="86"/><polygon class="p-down-area" :points="downAreaPoints"/><polyline class="p-down-line" :points="downLinePoints"/></svg><span class="p-wave-scale top">{{ downPeakMBs }} MB/s</span><span class="p-wave-scale mid">{{ downHalfMBs }} MB/s</span><span class="p-wave-scale bot">0</span><span class="p-wave-now" :class="downSpeedClass">↓ {{ downMBs }} MB/s</span></div>
           <div class="p-traffic-foot"><span>当前下载速度 <b class="hl-speed" :class="downSpeedClass">{{ downMBs }} MB/s</b></span><span>峰值 <b class="hl-peak">{{ downPeakMBs }} MB/s</b></span></div>
-          <div class="p-sub-traffic-log" :title="trafficLogPath"><span>traffic.log {{ trafficLogSizeText || '0.00 MB' }}</span><button class="open-log-btn" @click="openTrafficLog">打开日志</button></div>
+          <div class="p-sub-traffic-log" :title="trafficLogPath"><span>traffic.log {{ trafficLogSizeText || '0.00 MB' }} · {{ trafficLogTimeText }}</span><button class="open-log-btn" @click="openTrafficLog">打开日志</button></div>
           <div class="p-sub-traffic-time">{{ nowText }}</div>
         </div>
         <div class="sub-grid">
@@ -311,12 +314,13 @@
           <label class="chk"><input type="checkbox" v-model="logRegex">正则</label>
           <label class="chk"><input type="checkbox" v-model="logCase">区分大小写</label>
           <button @click="logPaused=!logPaused">{{ logPaused ? '继续' : '暂停' }}</button>
-          <button @click="logDesc=!logDesc">{{ logDesc ? '正序' : '倒序' }}</button>
+          <button @click="logDesc=!logDesc">{{ logDesc ? '最新在上' : '最旧在上' }}</button>
           <button @click="clearLogs">清空</button>
           <button @click="loadLogs">刷新</button>
         </div>
-        <div class="kv" style="margin:4px 10px"><span>V1 error.log（错误只追加）</span><b>{{ paths?.errorLog || '~/Library/Application Support/proxy-app/proxy-app/logs/error.log' }}</b></div>
-        <div class="kv" style="margin:4px 10px"><span>V1 core.log / traffic.log</span><b>{{ paths?.dataDir || '~/Library/Application Support/proxy-app/proxy-app' }}/logs/</b></div>
+        <div class="kv" style="margin:4px 10px"><span>V1 core.log（内核全级别：debug/info/警告/错误）</span><b>{{ paths?.dataDir || '~/Library/Application Support/VueClashMimo' }}/logs/core.log</b></div>
+        <div class="kv" style="margin:4px 10px"><span>V1 error.log（只记错误，找错误看这个）</span><b>{{ paths?.errorLog || '~/Library/Application Support/VueClashMimo/logs/error.log' }}</b></div>
+        <div class="kv" style="margin:4px 10px"><span>V1 traffic.log（流量，每小时整点追加上一小时）</span><b>{{ trafficLogPath }}</b></div>
         <div class="kv" style="margin:4px 10px"><span>错误 / 警告 / info / debug</span><b>{{ logCounts.error||0 }} / {{ logCounts.warning||0 }} / {{ logCounts.info||0 }} / {{ logCounts.debug||0 }} · 显示 {{ filteredLogs.length }} 条</b></div>
         <div class="log-box">
           <div v-for="(l,i) in filteredLogs" :key="i" class="log-line" :class="l.level"><span class="log-lv">{{ l.level }}</span>{{ l.line }}</div>
@@ -386,16 +390,22 @@ const msg = ref(''), err = ref('')
 // 红色错误提示框已删除：所有 err 只写 error.log（后端 pushLog level=error 追加），界面不显示、不闪
 let lastErrLogged='', lastErrLoggedAt=0
 function logErr(v){ const m=String(v||'').trim(); if(!m||(m===lastErrLogged&&Date.now()-lastErrLoggedAt<60000))return; lastErrLogged=m; lastErrLoggedAt=Date.now(); try{ apiInvoke('client-error', m).catch(()=>{}) }catch{} }
-watch(err, v=>logErr(v)), mode = ref('rule'), sub = ref(null), subs = ref([]), currentSubId = ref(null), subUrl = ref(''), subName = ref(''), showName = ref(false)
+watch(err, v=>logErr(v))
+const mode = ref('rule'), sub = ref(null), subs = ref([]), currentSubId = ref(null), subUrl = ref(''), subName = ref(''), showName = ref(false)
 const groups = ref([]), delays = ref({})
 const collapsed = ref({})
 // 延迟测试中间态：点测试先全部显示 test… 动画，至少 1 秒后才更新真实延迟，避免点了像没反应
 const testing = ref(new Set())
-// Timeout 计数（持久化）：只要测出连不通（1 次）节点页就直接不显示，不等 3 次、没有折叠栏；手动全部/分组延迟测试时才临时显示一起测，测通回来、仍连不通继续隐藏
+const delayError = ref('') // 测速没测成（内核未起/端口冲突）的真实原因，节点页明说，不只写日志
+const hideArmed = ref(false) // 本次开代理后真测速完成才允许隐藏；没测/没测成不藏，历史 Timeout/慢也不藏
+const normDelayResult = r => (r && typeof r === 'object' && r.delays && typeof r.delays === 'object') ? { delays: r.delays, error: r.error || '' } : { delays: (r && typeof r === 'object') ? r : {}, error: '' } // 旧主进程回 plain map，新主进程回 {delays,failed,error}
+// Timeout 计数（持久化）：测出连不通（1 次）记一笔。隐藏条件（用户规则）：系统代理/TUN 开启且本次开启后测速完成，
+// Timeout/慢节点才隐藏；代理关闭时全部节点显示不隐藏（历史 Timeout/慢也不藏），开代理后自动测速再藏。
 const timeoutCounts = ref((() => { try { return JSON.parse(localStorage.getItem('clashmimo-v1-timeoutCounts') || '{}') } catch { return {} } })())
-// Timeout 节点不显示（当前节点除外，免得看不见自己；测试中除外，手动测试时临时显示）；首页最快五和节点页共用
-const isTimeoutNode = n => n !== currentNode.value && !testing.value.has(n) && !effDelay(n) && ((n in delays.value) || (timeoutCounts.value[n] || 0) > 0)
-const isFolded = n => effDelay(n) > 500 && n !== currentNode.value && !currentGroupChain.value.includes(n) && !testing.value.has(n) // >500ms 慢节点同样不显示，手动测试时临时显示
+const hidingActive = computed(() => (running.value || tun.value) && hideArmed.value)
+// Timeout 节点隐藏（当前节点除外，免得看不见自己；测试中除外，测试时临时显示）；首页最快五和节点页共用
+const isTimeoutNode = n => hidingActive.value && n !== currentNode.value && !testing.value.has(n) && !effDelay(n) && ((n in delays.value) || (timeoutCounts.value[n] || 0) > 0)
+const isFolded = n => hidingActive.value && effDelay(n) > 500 && n !== currentNode.value && !currentGroupChain.value.includes(n) && !testing.value.has(n) // >500ms 慢节点同样隐藏，测试时临时显示
 function recordDelayResults(d) { const c = { ...timeoutCounts.value }; if (Object.keys(c).length > 1000) for (const k of Object.keys(c)) if (!(k in (d || {}))) delete c[k]; for (const [n, v] of Object.entries(d || {})) { if (v > 0) delete c[n]; else c[n] = (c[n] || 0) + 1 } timeoutCounts.value = c; try { localStorage.setItem('clashmimo-v1-timeoutCounts', JSON.stringify(c)) } catch (e) { console.warn('Timeout 计数存 localStorage 失败（不影响本次显示）', e) } }
 const wifi = ref(null), ethernet = ref([])
 const eth = computed(() => ethernet.value[0] || null)
@@ -437,7 +447,7 @@ const visibleNodes = g => visibleByGroup.value[g.name] || []
 const usableCount = g => visibleNodes(g).length
 const ruleSearch = ref(''), ruleRegex = ref(false), ruleCase = ref(false)
 const dnsOverride=ref(''),ipv6=ref(false); async function saveDns(){await call('settings',{dnsOverride:dnsOverride.value,ipv6:ipv6.value});msg.value='DNS/IPv6 已保存并热更新'}
-const logSearch = ref(''), logRegex = ref(false), logCase = ref(false), logPaused = ref(false), logDesc = ref(false), logClearedAt = ref(0)
+const logSearch = ref(''), logRegex = ref(false), logCase = ref(false), logPaused = ref(false), logDesc = ref(true), logClearedAt = ref(0)
 function makeMatcher(text, useRegex, caseSensitive) {
   if (!text) return { fn: () => true, err: '' }
   if (useRegex) { try { const re = new RegExp(text, caseSensitive ? '' : 'i'); return { fn: v => re.test(v), err: '' } } catch (e) { return { fn: () => false, err: '正则写错了：' + e.message } } }
@@ -459,6 +469,12 @@ const proxyGroupNow = computed(() => groups.value.find(x=>x.name==='PROXY')?.now
 const switchGroups = computed(() => groups.value.find(x=>x.name==='PROXY')?.all || [])
 const proxyGroups = computed(() => groups.value.filter(g => switchGroups.value.includes(g.name)))
 const allNodes = computed(() => [...new Set(groups.value.filter(g=>switchGroups.value.includes(g.name)).flatMap(g=>(g.all||[]).filter(n=>!smartGroups.includes(n) && !isFolded(n) && !isTimeoutNode(n))))].map(n=>[n,displayNode(n)]).sort((x,y)=>((delays.value[x[0]]||1e9)-(delays.value[y[0]]||1e9))||x[1].localeCompare(y[1])).map(x=>x[0]))
+// 已隐藏计数：节点页必须说清藏了多少、为什么藏（Timeout / >500ms 慢节点），全藏时更要说明，
+// 不能订阅里有节点、节点页却空着像节点丢了。计数与 visibleByGroup 同源（filtered - visible），搜索过滤时按匹配结果算。
+const hiddenByGroup = computed(() => { const m = {}; for (const g of groups.value) { const f = filteredNodes(g), vis = new Set(visibleByGroup.value[g.name] || []); const hid = f.filter(n => !vis.has(n)); m[g.name] = { total: f.length, visible: f.length - hid.length, hidden: hid.length, timeout: hid.filter(n => !(effDelay(n) > 500)).length, slow: hid.filter(n => effDelay(n) > 500).length } } return m })
+const hiddenStats = g => hiddenByGroup.value[g.name] || { total: 0, visible: 0, hidden: 0, timeout: 0, slow: 0 }
+const hiddenText = st => [st.timeout ? `Timeout ${st.timeout} 个` : '', st.slow ? `慢节点(>500ms) ${st.slow} 个` : ''].filter(Boolean).join(' · ')
+const nodeHiddenTotal = computed(() => { const seen = new Map(); for (const g of proxyGroups.value) { const vis = new Set(visibleByGroup.value[g.name] || []); for (const n of filteredNodes(g)) { if (smartGroups.includes(n)) continue; if (vis.has(n)) seen.set(n, 'visible'); else if (!seen.has(n)) seen.set(n, effDelay(n) > 500 ? 'slow' : 'timeout') } } const v = [...seen.values()]; return { total: v.length, visible: v.filter(x => x === 'visible').length, timeout: v.filter(x => x === 'timeout').length, slow: v.filter(x => x === 'slow').length, hidden: v.filter(x => x !== 'visible').length } }) // 跨组去重，同一节点在智能组+订阅组不重复计数
 // 美国节点判定与主进程 isUSNode 同一套（节点名认地区，不用出口 IP）
 function isHKNode(n){ return /香港|🇭🇰|Hong ?Kong|\bHK\b/i.test(String(n || '').replace(/^\[[^\]]+\]\s*/, '')) }
 function isUSNode(n){ return /美国|🇺🇸|洛杉矶|纽约|硅谷|西雅图|芝加哥|达拉斯|凤凰城|圣何塞|波特兰|丹佛|亚特兰大|迈阿密|United States|\bUSA\b|\bUS\b|Los Angeles|New York|Seattle|Chicago|Dallas|San Jose|Phoenix|Portland|Denver|Atlanta|Miami|Ashburn/i.test(String(n || '').replace(/^\[[^\]]+\]\s*/, '')) }
@@ -481,11 +497,12 @@ const trafficStats = ref(null)
 const todayDownText = computed(() => fmtBytes(trafficStats.value?.todayDown))
 const yesterdayDownText = computed(() => fmtBytes(trafficStats.value?.yesterdayDown))
 const hourDownText = computed(() => fmtBytes(trafficStats.value?.hourDown))
-const trafficLogPath = computed(() => trafficStats.value?.logFile || paths.value?.trafficLog || '~/Library/Application Support/proxy-app/proxy-app/logs/traffic.log')
+const trafficLogPath = computed(() => trafficStats.value?.logFile || paths.value?.trafficLog || '~/Library/Application Support/VueClashMimo/logs/traffic.log')
 // traffic.log 大小：打开时读一次，之后每小时整点更新一次（整点刚追加完上一小时流量）；不每秒刷新
 const trafficLogSize = ref(null)
 let trafficLogSizeHour = ''
 const trafficLogSizeText = computed(() => trafficLogSize.value == null ? '0.00 MB' : (trafficLogSize.value / 1048576).toFixed(2) + ' MB')
+const trafficLogTimeText = computed(() => { const d = new Date(nowTick.value); const prev = String(d.getHours()).padStart(2,'0') + ':00'; const next = String((d.getHours()+1)%24).padStart(2,'0') + ':00'; return '已记到 ' + prev + '，下次 ' + next + ' 追加' }) // traffic.log 每小时整点才追加上一小时，文件时间滞后是正常的，界面明说记到几点
 function refreshTrafficLogSize(force) { const d = new Date(), hk = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate() + ' ' + d.getHours(); if (!force && hk === trafficLogSizeHour) return; trafficLogSizeHour = hk
   const p = trafficLogPath.value
   if (p.startsWith('/')) { fetch('file://' + encodeURI(p)).then(r => r.arrayBuffer()).then(b => { trafficLogSize.value = b.byteLength }).catch(() => { if (Number.isFinite(trafficStats.value?.logSize)) trafficLogSize.value = trafficStats.value.logSize; else if (trafficLogSize.value == null) trafficLogSize.value = 0 }); return }
@@ -586,6 +603,8 @@ let networkInFlight = false
 async function loadNetwork(force) { if (networkInFlight && !force) return; networkInFlight = true; try { const n = await apiInvoke('network-info', !!force); wifi.value = n.wifi; ethernet.value = n.ethernet || [] } catch(e) { wifi.value = { ok:false, err:e.message } } finally { networkInFlight = false } }
 // refresh 合并：3 秒定时器与手动操作撞车时不并发跑两遍；进行中再调只排队补跑一次，保证操作后状态不丢
 let refreshPromise = null, refreshQueued = false
+let wasProxyOn = null // null=还没判定过（启动时代理已开也算刚开启，要自动测速后才隐藏）
+const scheduleAutoDelayTest = (tries = 0) => setTimeout(() => { if (!(running.value || tun.value)) return; if (testing.value.size) { if (tries < 10) scheduleAutoDelayTest(tries + 1); return } testDelay('全部') }, tries ? 1000 : 0)
 function refresh() { if (refreshPromise) { refreshQueued = true; return refreshPromise } refreshPromise = (async () => { do { refreshQueued = false; await doRefresh() } while (refreshQueued) })().finally(() => { refreshPromise = null }); return refreshPromise }
 let lastSubsSig = '', lastProxiesSig = '', lastRulesAt = 0, lastDetailNode = ''
 async function doRefresh() {
@@ -600,7 +619,7 @@ async function doRefresh() {
   const proxiesSig = JSON.stringify(Object.values(p.proxies || {}).map(x => [x.name, x.now || '', (x.all || []).join(',')]))
   if (proxiesSig !== lastProxiesSig) { lastProxiesSig = proxiesSig; groups.value = Object.values(p.proxies || {}).filter(x => x.all && x.all.length); nodeTypes.value = Object.fromEntries(Object.values(p.proxies||{}).map(x=>[x.name,x.type||''])) }
   let delaysChanged = false; const nextDelays = { ...delays.value }
-  for (const x of Object.values(p.proxies||{})) { const h=x.history||[]; const d = h.length ? h[h.length-1].delay : 0; if (h.length && nextDelays[x.name] !== d) { nextDelays[x.name] = d; delaysChanged = true } } // history 里 delay=0 是测过连不通，也要记下，节点页直接隐藏
+  for (const x of Object.values(p.proxies||{})) { const h=x.history||[]; const d = h.length ? h[h.length-1].delay : 0; if (h.length && nextDelays[x.name] !== d) { nextDelays[x.name] = d; delaysChanged = true } } // history 里 delay=0 是测过连不通，也要记下；是否隐藏看 hidingActive（代理/TUN 开且本次测速后）
   if (delaysChanged) delays.value = nextDelays
   if (currentNode.value && currentNode.value !== lastNodeForIp) { lastNodeForIp = currentNode.value
     if (!ipInfo.value && ipCache?.node === currentNode.value && ipCache.info?.ip) { ipInfo.value = ipCache.info; lastIpQueriedNode = currentNode.value } // 热更新重挂载同节点恢复缓存，不查
@@ -608,6 +627,11 @@ async function doRefresh() {
   const hist = p.proxies?.[currentNode.value]?.history || []
   delayMs.value = delays.value[currentNode.value] || hist[hist.length - 1]?.delay || 0
   if (currentNode.value !== lastDetailNode) { lastDetailNode = currentNode.value; loadNodeDetail() } // 节点没变不每 3 秒查详情（主进程要翻订阅原文）
+  // 开系统代理/TUN 后自动测速，测完才隐藏 Timeout/慢节点；关着全部显示。自动测速没测成（内核/端口问题）不隐藏、不重试刷屏，原因显示在节点页
+  const proxyOn = !!(running.value || tun.value)
+  if (!proxyOn) { wasProxyOn = false; hideArmed.value = false }
+  else if (wasProxyOn !== true && !subs.value.length) { wasProxyOn = true; hideArmed.value = false }
+  else if (wasProxyOn !== true && proxyGroups.value.length) { wasProxyOn = true; hideArmed.value = false; scheduleAutoDelayTest() }
   maybeAutoSwitch() // 延迟数据更新后才判定：美国 ≤300 不动、>300/连不通才换、香港兜底
 }
 async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; try { await call('toggle', !running.value); await refresh() } catch { msg.value=''; await refresh().catch(()=>{}) } busy.value = false }
@@ -619,7 +643,7 @@ async function seamlessSwitch(target, doSwitch) {
   switching.value = true; msg.value = ''
   try {
     if (target && !smartGroups.includes(target) && !groups.value.some(x => x.name === target)) {
-      const warm = apiInvoke('delay', target).then(d => { if (d && d[target]) delays.value = { ...delays.value, ...d } }).catch(() => {})
+      const warm = apiInvoke('delay', target).then(r => { const d = normDelayResult(r).delays; if (d[target]) delays.value = { ...delays.value, ...d } }).catch(() => {}) // 预热没测成不记 Timeout、不打扰切换
       await Promise.race([warm, new Promise(r => setTimeout(r, 1800))]) // 预热最多等1.8s，超时照常切不卡住
     }
     await doSwitch()
@@ -668,16 +692,18 @@ async function testDelay(g) {
   if (testing.value.size) return
   // 先把要测的节点全部切到 test…（含平时隐藏的 Timeout/慢节点，手动测试时才临时显示一起测，通了回来、仍连不通继续隐藏）
   const names = g === '全部' ? [...new Set(proxyGroups.value.flatMap(x => x.all || []))] : [...(groups.value.find(x => x.name === g)?.all || [])]
-  testing.value = new Set(names); msg.value = ''
+  testing.value = new Set(names); msg.value = ''; delayError.value = ''
   const t0 = Date.now()
   try {
-    const d = await call('delay', g)
-    const wait = 1000 - (Date.now() - t0); if (wait > 0) await new Promise(r => setTimeout(r, wait)) // test 至少显示 1 秒再更新
-    delays.value = { ...delays.value, ...d }; recordDelayResults(d)
+    const r = normDelayResult(await call('delay', g))
+    const wait = 1000 - (Date.now() - t0); if (wait > 0) await new Promise(r2 => setTimeout(r2, wait)) // test 至少显示 1 秒再更新
+    const d = r.delays // 只含真测到的（0=节点真 Timeout）；内核未起/端口冲突没测成的节点不在里面，不写 delay=0、不记计数、不隐藏
+    if (Object.keys(d).length) { delays.value = { ...delays.value, ...d }; recordDelayResults(d); hideArmed.value = true } // 真测到了才允许隐藏（且还要代理/TUN 开着，见 hidingActive）；全没测成不藏
     if (currentNode.value in d) { delayMs.value = d[currentNode.value] || 0; lastDelayAt.value = new Date().toLocaleTimeString() }
-  } catch {} finally { testing.value = new Set() }
+    if (r.error) { delayError.value = r.error; err.value = r.error } // 界面明说 + error.log 落一份
+  } catch (e) { delayError.value = '测速没测成：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') + '。这次不记 Timeout，节点不会被隐藏' } finally { testing.value = new Set() }
 }
-async function testCurrentNode() { if (!currentNode.value || busy.value || testing.value.size) return; busy.value = true; testing.value = new Set([currentNode.value]); const t0 = Date.now(); try { const d = await call('delay', currentNode.value); const wait = 1000 - (Date.now() - t0); if (wait > 0) await new Promise(r => setTimeout(r, wait)); delays.value = {...delays.value, ...d}; recordDelayResults(d); delayMs.value = d[currentNode.value] || 0; lastDelayAt.value = new Date().toLocaleTimeString(); } catch {} testing.value = new Set(); busy.value = false }
+async function testCurrentNode() { if (!currentNode.value || busy.value || testing.value.size) return; busy.value = true; testing.value = new Set([currentNode.value]); delayError.value = ''; const t0 = Date.now(); try { const r = normDelayResult(await call('delay', currentNode.value)); const wait = 1000 - (Date.now() - t0); if (wait > 0) await new Promise(r2 => setTimeout(r2, wait)); const d = r.delays; if (currentNode.value in d) { delays.value = {...delays.value, ...d}; recordDelayResults(d); delayMs.value = d[currentNode.value] || 0; lastDelayAt.value = new Date().toLocaleTimeString() } if (r.error) { delayError.value = r.error; err.value = r.error } } catch (e) { delayError.value = '测速没测成：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') + '。这次不记 Timeout，节点不会被隐藏' } testing.value = new Set(); busy.value = false } // 没测成保留原延迟显示，不改成 Timeout
 async function saveSettings() { await call('settings', {port: port.value, autostart: autostart.value}) }
 // 定时器/监听句柄全保存，卸载时清理：热更新重挂载不叠加（traffic 监听 preload 没暴露 off，用 disposed 守卫挡住旧回调）
 let disposed = false, networkTimer = null, refreshTimer = null, clockTimer = null
@@ -807,6 +833,10 @@ select{max-width:72%;padding:10px 12px;min-height:44px;border:1px solid #0000003
 .log-line{white-space:pre-wrap;word-break:break-all}.log-lv{display:inline-block;width:64px;font-weight:700;text-transform:uppercase}
 .log-line.error{color:#FF3B30}.log-line.warning{color:#FF9500}.log-line.debug{color:#3C3C4399}
 .msg{color:#06943D}.err{color:#FF3B30}.hint{color:#3C3C4399}
+.node-hidden-hint{color:#92400E;background:#FEF3C7;border-radius:999px;padding:2px 9px;font-size:12px;white-space:nowrap}
+.node-all-hidden{margin:6px 10px;padding:10px 12px;border-radius:10px;background:#FEF3C7;color:#92400E;font-size:13.5px;line-height:1.55}
+.node-delay-error{margin:6px 10px;padding:10px 12px;border-radius:10px;background:#FEE2E2;color:#991B1B;font-size:13.5px;line-height:1.55}
+.node-group-empty{grid-column:1/-1;margin:2px 0}
 .ok-text{color:#06943D}.bad-text{color:#FF3B30}
 .search-row{display:flex;align-items:center;gap:8px;margin:8px 10px 4px;min-height:39px;flex-wrap:wrap}
 .search-row input[type=text],.search-row>input{height:36px}

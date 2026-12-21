@@ -352,3 +352,45 @@
 
 ## 2026-12-21 版本号/检查更新/DMG
 - 此前有版本号但界面不显示、无检查更新、DMG 产物名不带版本且无发布配置。现界面显示 v1.3.0，手动检查更新查 `guoyuan96/VueClashMimo` Releases（私有/无 Release 时 404 如实提示），DMG 配置补齐。单测补版本号比对与 404/新版/最新版判定（假 fetch）。
+
+## 2026-12-21 V1 首页空白（mode 未声明）
+- 根源：删红色错误框时插入 `watch(err, v=>logErr(v)), mode = ref('rule'), ...`，把原本 `const ... mode = ref(...)` 的 const 声明截断，变成对未声明变量赋值。模块严格模式下 setup 直接抛 `ReferenceError: mode is not defined`，整个界面不渲染、首页空白。单测只测主进程逻辑、没渲染 App.vue，所以 88/88 全过也没发现——单测过不等于界面能打开。
+- 修复：`watch(err, v=>logErr(v))` 独立一行，下一行 `const mode = ref('rule'), sub = ...`。V2 同一处同修。
+- 顺修热更新：main.js 不再 mtime 比桌面/包内 renderer-dist，桌面存在就优先；判变改 index.html sha1。主进程改动需打包一次，界面修复热更新即可。
+- 验证：新增回归单测（禁止 watch 后逗号赋值 mode）；V1 单测 58/58；vite build 过，产物含系统代理/当前节点/检查更新；Electron 实渲染首页 DOM 文本完整、截图正常，无 console error。
+
+## 2026-12-21 V1 首页空白详细复盘（与 V2 分开记录）
+- 现象：用户 19:27 打开 V1，首页空白、不显示任何内容。不是数据丢了，也不是内核没起，是整个界面没有渲染出来。
+- 怎么定位到的：先在 VM 用 Electron 真渲染修复前的构建产物，DOM 文本为空，控制台直接报 `ReferenceError: mode is not defined`。顺着 `mode` 回查 `src/App.vue` 的声明处，发现那一行变成了 `watch(err, v=>logErr(v)), mode = ref('rule'), sub = ref(null), ...`，问题就在这里。
+- 「截断 const 声明」是什么意思：原来这一串变量是靠行首一个 `const` 一次声明的，形如 `const mode = ref('rule'), sub = ref(null), subs = ref([]), ...`，逗号后面每个都是新声明的变量。删首页红色错误框、改成错误只写 error.log 时，新加的 `watch(err, v=>logErr(v))` 插进了这一行，`const` 没了。没了 `const`，逗号就不再是「继续声明下一个变量」，而是 JS 的逗号运算符：整行变成一串普通表达式，先执行 watch，再给 `mode`、`sub`、`subs` 等一串从没声明过的变量赋值。
+- 为什么一打开就整页空白：Vue 单文件组件编译后是 ES 模块，模块天然是严格模式。严格模式下给未声明变量赋值不许偷偷建全局变量，直接抛 `ReferenceError: mode is not defined`。这行在组件 setup 阶段执行，setup 一抛错，组件挂载中断，后面的模板根本没机会渲染，所以看到的是整页空白，不只是首页某个卡片没数据。
+- 为什么构建没报错：这行语法本身合法（逗号运算符是合法写法），Vite 只做转译和打包、不执行 setup，所以 build 照样通过，产物里也确实含「系统代理」「当前节点」等文案——文案在包里，不等于运行时能跑到渲染那一步。
+- 为什么单元测试没测出来：当时的单测测的是主进程逻辑（mock Electron 加载 main.js 测配置生成、规则、流量记账等）和 update-check 的纯函数比对，没有一条测试真正 import 并挂载渲染过 `App.vue`，也不查浏览器控制台报错。88/88 是五个 App 的单测总数，全过只能证明被测的逻辑函数对，证明不了界面能打开。这是测试覆盖的缺口，不是用户看错。
+- 修复：`watch(err, v=>logErr(v))` 独立成一行（App.vue:389），下一行恢复 `const mode = ref('rule'), sub = ref(null), ...`（App.vue:390）。
+- 防再犯：新增回归单测，禁止再出现 `watch(err...), mode =` 这种把声明写成逗号赋值的写法；以后界面改动交付前要真渲染一遍看 DOM 和控制台，不能只看 build 和单测。
+- 验证（V1 本版）：单测 58/58（含新回归）；vite build 通过；Electron 实渲染修复前 DOM 为空+控制台报错、修复后首页 DOM 完整且截图正常；真机热更新后首页已恢复显示（当前节点/系统代理/TUN/代理模式/内核/代理 IP 都在，订阅数据完好）；V1 DMG 已生成（release/VueClashMimo-1.3.0-arm64.dmg）。
+- 仍待打包：顺修的 main.js 热更新判定（不再 mtime 比桌面/包内 renderer-dist、桌面存在就优先、index.html sha1 判变）是主进程改动，界面修复靠热更新已生效，但这处要打包一次才进包。
+
+## 2026-12-21 启动自检+渲染测试+全局错误弹框（V1）
+- 背景：首页空白（mode 未声明）那次单测 58/58、vite build 通过，界面照样白屏——缺真渲染验证；且未捕获错误原来只写 error.log，用户对着白屏不知道错在哪。
+- 新增 `scripts/render-check.cjs` + `npm run test:render`：Electron 隐藏窗（show:false、backgroundThrottling:false）真加载 `renderer-dist/index.html`，收集 console error/未捕获/加载失败/渲染进程崩溃，断言 `#app` 内含首页关键文字（ClashMimoV1/系统代理/当前节点），空白、报错或出现全局错误弹框任一即 exit 非 0；关键词只认 `#app` 内文本，弹框/源码文字不算数。跨平台：node 启动器模式下 Linux 无 DISPLAY 才用 xvfb-run 包一层，Mac/Windows（无 xvfb）直接起 Electron；无 preload 加载，接口未加载时首页骨架本就该渲染、业务错误只写 log 不弹框，正好一并验证。
+- 开发中踩坑（已修）：Electron 模式 argv 含开关与脚本自身路径，第一版参数解析把 `render-check.cjs` 源码当页面加载，源码里的关键词造成假 PASS（DOM 6766 字是源码长度）；负例空白页也报 PASS 才发现。修：参数解析排除脚本自身，只认 .html 参数；关键词改只查 `#app`。修后正例 #app 文本 246 字 PASS。
+- 全局错误弹框（`src/main.js` 界面入口层，热更新）：try/catch mount + Vue `errorHandler` + window `error`/`unhandledrejection` + 挂载后自检（rAF 与 300ms setTimeout 谁先到谁查、只查一次，查首页关键文字防空白），影响全局的错误直接原生 DOM 弹框显示错误信息（含堆栈截断 2000 字、关闭/重新加载按钮、textContent 写入防注入、内联样式不依赖 App CSS、已有弹框只更新不叠框），同时照旧回传 `client-error` 写 error.log；`reportError` 同错 60 秒去重不变，弹框不走该去重免被吞。普通业务错误（App.vue err/logErr，如接口未加载、查询失败）仍只写 log 不弹；图片等资源加载失败（error 事件 target 为元素）也只写 log。未改主进程 `main.js`，不需打包。
+- 验证：`npm test` 58/58；`npm run build` 通过（assets/index-DtTTUr5-.js）；`npm run test:render` PASS exit 0（#app 246 字、无 console error、无弹框，证明无 preload 的业务错误没误弹）。负例均 exit 1：空白页（缺三关键词）、注入未捕获 throw（console error+弹框显示 neg-test-boom）、注入 unhandledrejection（弹框显示 neg-reject-boom）、改掉模板关键词模拟空白（自检弹框「界面没有渲染出来」）。
+
+## 2026-12-21 订阅有节点但节点页无节点（隐藏无说明 + 测速误记 Timeout）
+- 现象：订阅里有节点，节点页却一个不显示，用户不知道节点去哪了。
+- 根源一（隐藏无说明）：Timeout 测一次就隐藏、>500ms 慢节点也隐藏，界面只显示「0 个可用」，不说藏了多少、为什么藏；全藏时整页像节点丢了。
+- 根源二（误记 Timeout）：主进程 `delayOne` 任何失败都回 delay=0——内核没起来、端口被另一版/其他代理占用、控制口连不上时测一次，全部节点被记 Timeout 计数（localStorage 持久化）藏光；`ensureCore` 抛错又被界面 catch 吞掉，只写日志不提示。
+- 根源三（隐藏时机不对）：代理关着也按历史 Timeout/慢隐藏。用户规则：系统代理/TUN 开启且测速后才隐藏，关闭时全部显示；开代理后自动测速。
+- 修复：① 界面 `hidingActive=(running||tun)&&hideArmed`，hideArmed 只在本次开启后真测到结果时置 true，关代理清掉；doRefresh 判定关→开（含启动已开）自动 `testDelay('全部')`，没测成不隐藏不重试。② 节点页搜索行/组标题显示已隐藏 Timeout/慢节点数（与 visible 同源计数、跨组去重），全藏/单组全藏明说原因与重测方法。③ 主进程 `apiStatus` 带 HTTP 状态：503=节点真连不通记 0；连不上控制口/404 等回 `{error}` 不进 delays，前端不合并、不记计数、不隐藏；delay IPC 先查 44617/19090 占用，冲突/内核起不来直接回真实原因，界面节点页显示 + `pushLog level=error` 写 error.log。回包改 `{delays,failed,error}`，界面兼容旧主进程 plain map。
+- 验证：新增单测 6 条（真 Timeout 记 0/404 不记、内核未起全没测成不回 0、端口占用报冲突、内核起不来报原因、隐藏文案/归一、隐藏条件开/关/TUN/未测四态），共 64/64；vite build 过（assets/index-BJ2WGK7N.js）；render-check PASS；Electron mock 真渲染：关代理历史 Timeout+800ms 节点全显示，开代理自动测速后隐藏并显示计数，无 console error。
+- 待打包：主进程测速区分需打包一次进包；界面部分热更新先行。真机未验证（VM 无 ~/Desktop，桌面同步待父级执行：assets 先、index.html 最后、旧 assets 进回收站）。
+
+- 2026-12-21 V1 数据目录 proxy-app/proxy-app 双层：用户问日志目录为何不在自己目录。根源：最初工程名 proxy-app，Electron userData=appData/proxy-app，代码 dataDir 又拼一层 proxy-app；改名多次（代理上网/畅行/ChangXing/ClashData/VueMiMo/VueClashMimo）后为防订阅丢失把 userData 钉死旧名，双层与旧名一直保留。修复：统一 `~/Library/Application Support/VueClashMimo/` 单层（userData=dataDir），启动一次性迁移旧目录订阅（合并去重、新目录已有为底）/traffic-stats/logs（缺失复制、两边都有旧的追加合并）/mihomo/Local+Session Storage，标记文件只迁一次防删订阅复活，旧目录保留不删；界面日志兜底路径、package.json name 同步。验证：单测 67/67（迁移新增 3 条）、vite build、render-check PASS。待打包一次（主进程）+真机首开核对订阅/节点/日志/账本数量；桌面同步待父级（main.js/package.json/tests/README/BUG_LOG/src/App.vue + renderer-dist assets 先、index.html 最后）。
+
+## 2026-12-21 日志看不懂/时间不像最新
+- 现象：用户不知道错误提示在哪、日志时间不像最新、core.log 全级别混、traffic 时间不对。
+- 根因：日志页默认旧在上新在下；界面没标注 core/error/traffic 分工；traffic.log 每小时整点才追加上一小时，文件时间必然滞后且界面没说明。
+- 修复：默认最新在上（按钮显示当前排序）；日志页三行分别标注 core 全级别/error 只错误/traffic 每小时追加及各自路径；订阅页 traffic.log 行显示已记到整点与下次追加整点。纯界面改动，热更新，不用打包。
+- 验证：单测新增回归，vite build 通过。真机显示待用户确认。

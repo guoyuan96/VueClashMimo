@@ -240,10 +240,26 @@ cd ~/Desktop/VueClashMimo && npm install && npm run pack && cp -R release/mac*/*
 - 2026-12-21 ClashMimoV1 溢出收紧：图标34/字15.5，≤1100px 28/13.5，≤960px 24/11.5，标题 ClashMimoV1；热更新，不打包。
 
 ## V1/V2 分开（2026-12-21）
-V1 独立：工程 ~/Desktop/VueClashMimo、数据 ~/Library/Application Support/proxy-app/proxy-app/、日志 logs/{core,error,traffic}.log、端口 44617/19090/1053。闲置（代理/TUN 都关）不起内核；关代理停内核。错误不弹红框，只写 error.log。仅 V2 首次启动复制订阅 URL，其余互不共享。
+V1 独立：工程 ~/Desktop/VueClashMimo、数据 ~/Library/Application Support/VueClashMimo/、日志 logs/{core,error,traffic}.log、端口 44617/19090/1053。闲置（代理/TUN 都关）不起内核；关代理停内核。错误不弹红框，只写 error.log。仅 V2 首次启动复制订阅 URL，其余互不共享。
 
 ## 版本号 / 检查更新 / DMG（2026-12-21）
 - 当前版本 v1.3.0，唯一来源 `package.json` 的 `version`；界面显示版本号。
 - 「检查更新」手动触发：查 GitHub 仓库 `guoyuan96/VueClashMimo` 的 Releases 最新版并比对版本号；有新版显示「打开下载」下 DMG 手动安装。仓库私有/未发 Release 时接口 404，界面如实提示未找到公开版本，不假装最新。不自动下载安装（未签名自动更新会被 Gatekeeper 拦）。
 - DMG：electron-builder mac target 为 dmg+zip，产物名带版本号和架构，`npm run pack` 在 `release/` 生成 DMG（本地打包不发布）；`npm run dist` 额外发布到 GitHub Releases（需 GH_TOKEN）。
 - 发版流程：改代码 → `npm test` 全过 → 升版本号 → 打包真机验证 → 推 GitHub → 打 tag 发 Release 并上传 DMG。
+
+- 2026-12-21 修复首页空白：App.vue 中 `mode` 等变量恢复 const 声明（曾因 watch 插入截断声明致 ReferenceError 整页空白）；热更新改为桌面 renderer-dist 优先 + index.html 内容哈希判变。
+
+## 启动自检 / 渲染测试 / 全局错误弹框（2026-12-21）
+- 交付前界面验证三件套：`npm test`（58 个单测）+ `npm run build` + `npm run test:render`。渲染测试用 Electron 隐藏窗真加载 `renderer-dist/index.html`，查 console error/未捕获错误，并断言 `#app` 含 ClashMimoV1/系统代理/当前节点；空白或报错 exit 非 0。Linux 无显示器自动用 xvfb-run，Mac 直接跑（Mac 无 xvfb，不需要）。
+- 错误分两类：普通业务错误只写 `logs/error.log` 不弹框（规矩不变）；影响全局的未捕获错误（挂载/setup 抛错、未处理 Promise 拒绝、挂载后自检发现首页空白）在界面直接弹框显示错误信息并可重新加载，同时仍写 error.log，不再只对着白屏猜。
+- 本次只改界面入口 `src/main.js`、新增 `scripts/render-check.cjs`、`package.json` 加 `test:render` 脚本；主进程 `main.js` 未改，热更新生效，不用打包。
+
+- 2026-12-21 节点隐藏规则纠正 + 隐藏计数 + 测速没测成不记 Timeout：隐藏条件改为「系统代理/TUN 开启且本次开启后测速完成」——代理关闭时全部节点显示不隐藏（历史 Timeout/慢节点也不藏）；开系统代理/TUN（或启动时代理已开）后自动全部延迟测速，测完才隐藏 Timeout 与 >500ms 慢节点，关代理恢复全显示。节点页搜索行与每组标题显示「已隐藏 Timeout X 个 · 慢节点(>500ms) Y 个」（跨组去重），全被隐藏时明说订阅有几个节点、全藏原因和重测方法，单组全藏也有说明。测速后端区分真 Timeout 与没测成：mihomo 回 503 才是节点连不通记 delay=0；内核未起/端口被占（混合口 44617/控制口 19090 先查占用）/控制口连不上/节点不在配置里（404）一律不回 delay=0、不写 Timeout 计数、不隐藏，真实原因显示在节点页并写 error.log。界面热更新立即生效（隐藏规则/计数/自动测速/提示，兼容旧主进程 plain map 回包）；测速后端区分在主进程 `main.js`，需打包一次后端口冲突/内核未起才不再误记 Timeout。不打包 DMG 本次未做。验证：单测 64/64、vite build、render-check PASS、Electron mock 真渲染（关代理 3 节点全显示无隐藏提示；开代理自动测速后显示「已隐藏 Timeout 1 个 · 慢节点(>500ms) 1 个」）。
+
+- 2026-12-21 V1 数据目录统一为自己的目录 `~/Library/Application Support/VueClashMimo/`（单层，state.json/traffic-stats.json/logs/{core,error,traffic}.log/mihomo/ 都在里面；V2 独立 `VueClashMimoV2/` 不变）。以前是 `proxy-app/proxy-app/` 双层：最初工程名 proxy-app，Electron userData 已是 appData/proxy-app，代码又在里面再建一层 proxy-app；多次改名后为防订阅丢失一直钉回旧目录。现主进程启动时一次性迁移（标记 `.data-dir-migrated.json` 防重复/防删订阅复活）：旧目录（proxy-app/代理上网/畅行/ChangXing/ClashData/VueMiMo/VueClashMimo 各旧名下的嵌套 proxy-app/）订阅合并去重、traffic-stats/logs/mihomo 复制或追加合并、旧 userData 的 Local/Session Storage 补齐；旧目录原样保留不删当备份，确认新目录正常后可手动删。日志页路径由主进程 paths 回报新目录。package.json name 改 vueclashmimo（appId 不变，权限/开机自启不受影响）。主进程改动，需打包一次才生效；界面兜底路径已热更新。验证：单测 67/67（新增迁移 3 条：单层目录、旧双层订阅/日志/账本迁入且只迁一次、新目录已有订阅只补不重复）、vite build、render-check PASS。真机打包后首开核对：订阅条数/节点数、logs 三文件、流量账本与迁移前一致。
+
+## 日志说明（2026-12-21）
+- 日志页默认最新在上，按钮可切最旧在上。
+- core.log：内核全级别（debug/info/警告/错误）混在一起；error.log：只记错误，找错误看这个；traffic.log：流量，每小时整点追加上一小时，所以文件时间滞后，界面显示已记到几点、下次几点追加。
+- V1 日志目录 ~/Library/Application Support/VueClashMimo/logs/，V2 为 VueClashMimoV2/logs/，分开不共用。

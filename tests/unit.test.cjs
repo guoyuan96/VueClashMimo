@@ -9,7 +9,7 @@ const handlers = {}
 const dialogState = { response: 1 }
 const clipboardState = { text: '' }
 const electronMock = {
-  app: { getPath: n => n === 'appData' ? tmp : path.join(tmp, 'proxy-app'), setPath() {}, whenReady: () => new Promise(() => {}), on() {}, setLoginItemSettings() {}, exit() {} },
+  app: { _ud: path.join(tmp, 'proxy-app'), getPath(n) { return n === 'appData' ? tmp : this._ud }, setPath(n, v) { if (n === 'userData') this._ud = v }, whenReady: () => new Promise(() => {}), on() {}, setLoginItemSettings() {}, exit() {} },
   BrowserWindow: class { constructor() { this.webContents = { on() {}, send() {}, isDestroyed: () => false } } on() {} loadFile() {} loadURL() {} isDestroyed() { return false } },
   ipcMain: { handle: (ch, fn) => { handlers[ch] = fn } },
   shell: { openPath: async () => '' },
@@ -190,7 +190,7 @@ test('delayAll: 120 节点并发不超过 48、结果齐全', async () => {
     setTimeout(() => { cur--; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ delay: 66 })) }, 30) })
   await new Promise(r => ctrl.listen(19090, '127.0.0.1', r))
   try { const out = await M.delayAll(Array.from({ length: 120 }, (_, i) => 'n' + i))
-    assert.strictEqual(Object.keys(out).length, 120); assert.ok(max <= 48, 'max=' + max); assert.ok(max > 1) }
+    assert.strictEqual(Object.keys(out.delays).length, 120); assert.strictEqual(out.failed.length, 0); assert.ok(max <= 48, 'max=' + max); assert.ok(max > 1) }
   finally { ctrl.closeAllConnections?.(); ctrl.close() } })
 
 // ---------- 日志 ----------
@@ -324,4 +324,142 @@ test('IPC save-traffic-log: 编辑保存写回文件并回大小', async () => {
   const r = await ipc('save-traffic-log', '2026-12-21 04:00:00 [流量统计] 手改一行\n')
   assert.strictEqual(fs.readFileSync(M.trafficLogFile(), 'utf8'), '2026-12-21 04:00:00 [流量统计] 手改一行\n')
   assert.strictEqual(r.size, fs.statSync(M.trafficLogFile()).size)
+})
+
+test('回归: App.vue setup 变量必须 const 声明（watch 后逗号赋值 mode 未声明曾致首页空白）', () => {
+  const vue = fs.readFileSync(path.join(__dirname, '..', 'src', 'App.vue'), 'utf8')
+  assert.doesNotMatch(vue, /watch\(err[^\n]*\),\s*mode\s*=/)
+  assert.match(vue, /\nconst mode = ref\('rule'\)/)
+})
+
+// ---------- 测速没测成不记 Timeout（内核未起/端口冲突）+ 节点页隐藏计数 ----------
+test('delayAll: 节点真 Timeout 记 0，404 没测成不进 delays 并报原因', async () => {
+  const ctrl = http.createServer((req, res) => { res.setHeader('content-type', 'application/json')
+    if (req.url.includes('/ok/')) res.end(JSON.stringify({ delay: 66 }))
+    else if (req.url.includes('/dead/')) { res.statusCode = 503; res.end(JSON.stringify({ message: 'dial tcp: i/o timeout' })) }
+    else { res.statusCode = 404; res.end(JSON.stringify({ message: 'proxy not found' })) } })
+  await new Promise(r => ctrl.listen(19090, '127.0.0.1', r))
+  try { const out = await M.delayAll(['ok', 'dead', 'missing'])
+    assert.deepStrictEqual(out.delays, { ok: 66, dead: 0 }) // dead 是真 Timeout 才记 0
+    assert.strictEqual(out.failed.length, 1); assert.strictEqual(out.failed[0].name, 'missing')
+    assert.match(out.error, /1 个节点没测成/); assert.match(out.error, /没记 Timeout、没隐藏/) }
+  finally { ctrl.closeAllConnections?.(); ctrl.close() } })
+test('delayAll: 内核未起（控制口连不上）全部没测成、不回 delay=0', async () => {
+  const out = await M.delayAll(['a', 'b']) // 19090 无服务 = 内核没起来
+  assert.deepStrictEqual(out.delays, {}); assert.strictEqual(out.failed.length, 2)
+  assert.match(out.error, /测速没测成/); assert.match(out.error, /不记 Timeout/); assert.match(out.failed[0].error, /内核没起来或端口被/) })
+test('IPC delay: 混合端口被占直接报端口冲突，不起内核、不记 Timeout', async () => {
+  reset()
+  const blocker = http.createServer((req, res) => res.end('x'))
+  await new Promise(r => blocker.listen(44617, '127.0.0.1', r))
+  try { const out = await ipc('delay', '全部')
+    assert.deepStrictEqual(out.delays, {}); assert.match(out.error, /端口 44617 已被占用/); assert.match(out.error, /不记 Timeout/)
+    assert.ok(M.logs.some(l => l.level === 'error' && l.line.includes('端口 44617 已被占用'))) }
+  finally { blocker.closeAllConnections?.(); blocker.close() } })
+test('IPC delay: 内核起不来（无订阅）报真实原因、不记 Timeout', async () => {
+  reset({ subscriptions: [], currentSubId: null })
+  const out = await ipc('delay', '全部')
+  assert.deepStrictEqual(out.delays, {}); assert.match(out.error, /内核没起来/); assert.match(out.error, /还没有导入订阅/); assert.match(out.error, /不记 Timeout/) })
+test('渲染层: 隐藏计数文案/测速结果归一/全藏原因模板', () => {
+  const vue = fs.readFileSync(path.join(__dirname, '..', 'src', 'App.vue'), 'utf8')
+  const grab = re => { const m = vue.match(re); assert.ok(m, String(re)); return m[0] }
+  const code = [grab(/const hiddenText = .*/), grab(/const normDelayResult = .*/),
+    'module.exports = { hiddenText, normDelayResult }'].join('\n')
+  const mod = { exports: {} }; new Function('module', 'exports', code)(mod, mod.exports)
+  assert.strictEqual(mod.exports.hiddenText({ timeout: 3, slow: 2 }), 'Timeout 3 个 · 慢节点(>500ms) 2 个')
+  assert.strictEqual(mod.exports.hiddenText({ timeout: 0, slow: 1 }), '慢节点(>500ms) 1 个')
+  assert.strictEqual(mod.exports.hiddenText({ timeout: 0, slow: 0 }), '')
+  assert.deepStrictEqual(mod.exports.normDelayResult({ delays: { a: 0 }, error: 'x' }), { delays: { a: 0 }, error: 'x' })
+  assert.deepStrictEqual(mod.exports.normDelayResult({ a: 66 }), { delays: { a: 66 }, error: '' }) // 旧主进程 plain map 兼容
+  assert.deepStrictEqual(mod.exports.normDelayResult(null), { delays: {}, error: '' })
+  assert.match(vue, /已隐藏 \{\{ hiddenText\(nodeHiddenTotal\) \}\}/)
+  assert.match(vue, /全被隐藏了/)
+  assert.match(vue, /v-if="delayError"/)
+  assert.match(vue, /本组 \{\{ hiddenStats\(g\)\.total \}\} 个全被隐藏/) })
+test('渲染层: 隐藏条件=代理/TUN开启且测速后，关闭时全显示', () => {
+  const vue = fs.readFileSync(path.join(__dirname, '..', 'src', 'App.vue'), 'utf8')
+  const grab = re => { const m = vue.match(re); assert.ok(m, String(re)); return m[0] }
+  const code = [
+    'const ref = v => ({ value: v }), computed = fn => ({ get value() { return fn() } })',
+    'const running = ref(false), tun = ref(false), hideArmed = ref(false), currentNode = ref("cur"), testing = ref(new Set())',
+    'const delays = ref({ a: 0, b: 800, cur: 0 }), timeoutCounts = ref({ a: 1 }), currentGroupChain = ref([])',
+    'const effDelay = n => delays.value[n] || 0',
+    grab(/const hidingActive = .*/), grab(/const isTimeoutNode = .*/), grab(/const isFolded = .*/),
+    'module.exports = { running, tun, hideArmed, isTimeoutNode, isFolded }',
+  ].join('\n')
+  const mod = { exports: {} }; new Function('module', 'exports', code)(mod, mod.exports)
+  const R = mod.exports
+  // 代理关闭：历史 Timeout/慢全显示不隐藏（哪怕之前测过 hideArmed 还没清）
+  R.hideArmed.value = true
+  assert.strictEqual(R.isTimeoutNode('a'), false); assert.strictEqual(R.isFolded('b'), false)
+  // 刚开代理还没测速：不隐藏
+  R.running.value = true; R.hideArmed.value = false
+  assert.strictEqual(R.isTimeoutNode('a'), false); assert.strictEqual(R.isFolded('b'), false)
+  // 开代理且测速完成：Timeout/慢才隐藏，当前节点不藏
+  R.hideArmed.value = true
+  assert.strictEqual(R.isTimeoutNode('a'), true); assert.strictEqual(R.isFolded('b'), true); assert.strictEqual(R.isTimeoutNode('cur'), false)
+  // 只开 TUN 同样算开启；全关恢复全显示
+  R.running.value = false; R.tun.value = true
+  assert.strictEqual(R.isTimeoutNode('a'), true)
+  R.tun.value = false
+  assert.strictEqual(R.isTimeoutNode('a'), false); assert.strictEqual(R.isFolded('b'), false)
+  // 开代理自动测速 + 关代理清 hideArmed 的接线
+  assert.match(vue, /scheduleAutoDelayTest\(\)/)
+  assert.match(vue, /if \(!proxyOn\) \{ wasProxyOn = false; hideArmed\.value = false \}/)
+  assert.match(vue, /recordDelayResults\(d\); hideArmed\.value = true/) })
+
+// ---------- 数据目录统一 VueClashMimo（2026-12-21） ----------
+test('dataDir: 单层 VueClashMimo，不再 proxy-app/proxy-app', () => {
+  assert.strictEqual(M.DATA_DIR_NAME, 'VueClashMimo')
+  assert.strictEqual(M.dataDir(), path.join(tmp, 'VueClashMimo')) })
+test('migrateDataDir: 旧双层订阅/日志/账本迁入新目录，旧目录保留，只迁一次', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcm-migrate-'))
+  const old = path.join(root, 'proxy-app', 'proxy-app')
+  fs.mkdirSync(path.join(old, 'logs'), { recursive: true }); fs.mkdirSync(path.join(old, 'mihomo'), { recursive: true })
+  fs.writeFileSync(path.join(old, 'state.json'), JSON.stringify({ port: 44617, currentSubId: 's1',
+    subscriptions: [{ id: 's1', name: '订阅1', url: 'https://a.example/x', raw: 'proxies: []', count: 39 }] }))
+  fs.writeFileSync(path.join(old, 'traffic-stats.json'), '{"days":{"2026-12-21":123}}')
+  fs.writeFileSync(path.join(old, 'logs', 'error.log'), '旧错误一行\n')
+  fs.writeFileSync(path.join(old, 'logs', 'traffic.log'), '旧流量一行\n')
+  fs.writeFileSync(path.join(old, 'mihomo', 'config.yaml'), 'mixed-port: 44617\n')
+  fs.mkdirSync(path.join(root, 'proxy-app', 'Local Storage', 'leveldb'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'proxy-app', 'Local Storage', 'leveldb', 'CURRENT'), 'MANIFEST')
+  const r = M.migrateDataDir(root)
+  const canon = path.join(root, 'VueClashMimo')
+  assert.strictEqual(r.dir, canon); assert.ok(r.migrated)
+  const st = JSON.parse(fs.readFileSync(path.join(canon, 'state.json'), 'utf8'))
+  assert.strictEqual(st.subscriptions.length, 1); assert.strictEqual(st.subscriptions[0].count, 39)
+  assert.ok(fs.readFileSync(path.join(canon, 'logs', 'error.log'), 'utf8').includes('旧错误一行'))
+  assert.ok(fs.readFileSync(path.join(canon, 'logs', 'traffic.log'), 'utf8').includes('旧流量一行'))
+  assert.ok(fs.existsSync(path.join(canon, 'traffic-stats.json')))
+  assert.ok(fs.existsSync(path.join(canon, 'mihomo', 'config.yaml')))
+  assert.ok(fs.existsSync(path.join(canon, 'Local Storage', 'leveldb', 'CURRENT')))
+  assert.ok(fs.existsSync(path.join(old, 'state.json'))) // 旧目录保留不删
+  // 只迁一次：新目录删掉订阅后重跑迁移不复活、日志不重复追加
+  st.subscriptions = []; fs.writeFileSync(path.join(canon, 'state.json'), JSON.stringify(st))
+  const r2 = M.migrateDataDir(root)
+  assert.strictEqual(r2.migrated, false)
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(canon, 'state.json'), 'utf8')).subscriptions.length, 0)
+  assert.strictEqual(fs.readFileSync(path.join(canon, 'logs', 'error.log'), 'utf8').split('旧错误一行').length - 1, 1)
+  fs.rmSync(root, { recursive: true, force: true }) })
+test('migrateDataDir: 新目录已有订阅时只补不重复的旧订阅', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcm-migrate2-'))
+  const canon = path.join(root, 'VueClashMimo'), old = path.join(root, 'ClashData', 'proxy-app')
+  fs.mkdirSync(canon, { recursive: true }); fs.mkdirSync(old, { recursive: true })
+  fs.writeFileSync(path.join(canon, 'state.json'), JSON.stringify({ currentSubId: 'n1', subscriptions: [{ id: 'n1', url: 'https://new.example/x' }] }))
+  fs.writeFileSync(path.join(old, 'state.json'), JSON.stringify({ subscriptions: [{ id: 'o1', url: 'https://new.example/x' }, { id: 'o2', url: 'https://old.example/y' }] }))
+  M.migrateDataDir(root)
+  const st = JSON.parse(fs.readFileSync(path.join(canon, 'state.json'), 'utf8'))
+  assert.deepStrictEqual(st.subscriptions.map(x => x.url), ['https://new.example/x', 'https://old.example/y'])
+  assert.strictEqual(st.currentSubId, 'n1')
+  fs.rmSync(root, { recursive: true, force: true }) })
+test('日志页: 默认最新在上 + core/error/traffic 分工标注 + traffic 时间说明', () => {
+  const vue = fs.readFileSync(path.join(__dirname, '..', 'src', 'App.vue'), 'utf8')
+  assert.match(vue, /logDesc = ref\(true\)/)
+  assert.match(vue, /最新在上/)
+  assert.match(vue, /core\.log（内核全级别/)
+  assert.match(vue, /error\.log（只记错误/)
+  assert.match(vue, /traffic\.log（流量，每小时整点追加/)
+  assert.match(vue, /trafficLogTimeText/)
+  assert.match(vue, /已记到/)
 })
