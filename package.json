@@ -1,0 +1,63 @@
+{
+  "build": {
+    "appId": "com.guoyuan.proxy-app",
+    "extraResources": [
+      {
+        "filter": [
+          "mihomo-darwin-arm64",
+          "geo/**"
+        ],
+        "from": "core",
+        "to": "core"
+      }
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer-dist/**",
+      "package.json",
+      "!dist/**",
+      "!release/**"
+    ],
+    "icon": "build/icon.png",
+    "linux": {
+      "target": "AppImage"
+    },
+    "mac": {
+      "icon": "build/icon.png",
+      "target": "dmg",
+      "category": "public.app-category.utilities"
+    },
+    "productName": "VueClashMimo",
+    "win": {
+      "icon": "build/icon.png",
+      "target": "nsis"
+    },
+    "directories": {
+      "output": "release"
+    }
+  },
+  "dependencies": {
+    "yaml": "^2.6.1"
+  },
+  "description": "VueClashMimo",
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "vite": "^6.0.7",
+    "vue": "^3.5.13"
+  },
+  "main": "main.js",
+  "name": "proxy-app",
+  "private": true,
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "pack": "node scripts/generate-icon.mjs && node scripts/fetch-core.mjs && vite build && electron-builder",
+    "start": "vite build && electron .",
+    "fetch-core": "node scripts/fetch-core.mjs",
+    "test": "node --test tests/unit.test.cjs"
+  },
+  "version": "1.3.0"
+}

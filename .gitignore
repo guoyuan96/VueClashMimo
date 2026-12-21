@@ -1,0 +1,32 @@
+# 依赖（npm install 可重新生成）
+node_modules/
+
+# 构建产物（npm run pack 可重新生成）
+dist/
+renderer-dist/
+out/
+release/
+*.dmg
+*.exe
+*.AppImage
+*.blockmap
+
+# 打包前自动下载的内核与数据库（scripts/fetch-core.mjs）
+core/mihomo-*
+core/geo/
+build/icon.png
+
+# 本地数据与日志（可能含订阅地址，不要提交）
+*.log
+.env
+.env.*
+!.env.example
+subscriptions*.json
+config.yaml
+config.yml
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp
