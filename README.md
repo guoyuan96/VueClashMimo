@@ -241,3 +241,9 @@ cd ~/Desktop/VueClashMimo && npm install && npm run pack && cp -R release/mac*/*
 
 ## V1/V2 分开（2026-12-21）
 V1 独立：工程 ~/Desktop/VueClashMimo、数据 ~/Library/Application Support/proxy-app/proxy-app/、日志 logs/{core,error,traffic}.log、端口 44617/19090/1053。闲置（代理/TUN 都关）不起内核；关代理停内核。错误不弹红框，只写 error.log。仅 V2 首次启动复制订阅 URL，其余互不共享。
+
+## 版本号 / 检查更新 / DMG（2026-12-21）
+- 当前版本 v1.3.0，唯一来源 `package.json` 的 `version`；界面显示版本号。
+- 「检查更新」手动触发：查 GitHub 仓库 `guoyuan96/VueClashMimo` 的 Releases 最新版并比对版本号；有新版显示「打开下载」下 DMG 手动安装。仓库私有/未发 Release 时接口 404，界面如实提示未找到公开版本，不假装最新。不自动下载安装（未签名自动更新会被 Gatekeeper 拦）。
+- DMG：electron-builder mac target 为 dmg+zip，产物名带版本号和架构，`npm run pack` 在 `release/` 生成 DMG（本地打包不发布）；`npm run dist` 额外发布到 GitHub Releases（需 GH_TOKEN）。
+- 发版流程：改代码 → `npm test` 全过 → 升版本号 → 打包真机验证 → 推 GitHub → 打 tag 发 Release 并上传 DMG。

@@ -257,6 +257,9 @@
         <div>
           <div class="card setting-box">
             <h3>内核 / 技术栈</h3>
+            <div class="setting-row"><span>软件版本</span><b>v{{ appVersion }}</b></div>
+            <div class="setting-row"><span>检查更新</span><span><button :disabled="updateChecking" @click="checkUpdate">{{ updateChecking ? '检查中…' : '检查更新' }}</button><button v-if="updateUrl" @click="openUpdateDownload">打开下载</button></span></div>
+            <div v-if="updateMsg" class="setting-row"><span></span><span>{{ updateMsg }}</span></div>
             <div class="setting-row"><span>代理内核</span><b>mihomo {{ version }}</b></div>
             <div class="setting-row"><span>界面</span><b>Electron 33 + Vue 3 + Vite 6</b></div>
             <div class="setting-row"><span>打包</span><b>electron-builder 25</b></div>
@@ -330,6 +333,18 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, h, watch } from 'vue'
 import catIcon from './cat.png'
+import { APP_VERSION, checkForUpdate } from './update-check.js'
+const appVersion = APP_VERSION
+const updateChecking = ref(false), updateMsg = ref(''), updateUrl = ref('')
+async function checkUpdate() {
+  if (updateChecking.value) return
+  updateChecking.value = true; updateMsg.value = '正在检查更新…'; updateUrl.value = ''
+  try { const r = await checkForUpdate('VueClashMimo'); updateMsg.value = r.message; updateUrl.value = r.status === 'available' ? r.url : '' }
+  catch (e) { updateMsg.value = String(e?.message || e) }
+  finally { updateChecking.value = false }
+}
+function openUpdateDownload() { if (updateUrl.value) window.open(updateUrl.value, '_blank') }
+
 // 全站小图标统一内联 SVG：24 viewBox、stroke currentColor、线宽 1.8、圆头圆角；尺寸/颜色由 CSS 控制，hover 不变白。品牌 logo 仍用 cat.png（用户批准的 猫图标，桌面图标同图），不在此列。
 const ICON_PATHS = {
   home: '<path d="M4 11.2 12 4l8 7.2"/><path d="M6.2 9.6V20h11.6V9.6"/><path d="M9.8 20v-5h4.4v5"/>',
